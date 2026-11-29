@@ -375,8 +375,8 @@ class OralBLiveCoordinator:
         # do not retain discarded BLE clients.
         self._missing_smiley_services: WeakKeyDictionary = WeakKeyDictionary()
         # Set only by a read-corroborated "not found" on a table lacking FF0A;
-        # remembered until the integration reloads. A real FF0A notification
-        # clears it.
+        # remembered until the integration reloads (later connections skip the
+        # FF0A notify and reads).
         self._smiley_absent = False
         # _state_updated_at value for which a reconnect was already made.
         self._reconnected_for_state_at: float | None = None
