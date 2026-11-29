@@ -155,10 +155,14 @@ PASSIVE_SESSION_ACTIVE_STATES = {RUNNING_STATE, 8}
 # wall time. Timer-less selection-menu/pre-run events are rejected separately.
 MIN_PASSIVE_SESSION_SECONDS = 10
 
-# States in which the brush is reachable and worth connecting to in
-# LIVE mode. Charging (4) is included: docked is the most reliable
-# moment to win the free slot before a session starts.
+# States in which the brush is reachable (used to keep a held connection
+# open, not to start one).
 AWAKE_STATES = {1, 2, 3, 4, 5, 8, 9, 10}
+# LIVE mode opens a connection only for a real brushing session. The brush
+# drops an idle client after ~30 s on its own and blinks blue on every
+# connect, so connecting while idle (2) or charging (4) makes a battery-draining
+# reconnect loop. Mid-session link drops still reconnect (state is 3 or 8).
+LIVE_CONNECT_STATES = frozenset(PASSIVE_SESSION_ACTIVE_STATES)
 # States in which the brush will not hold a connection anyway.
 RELEASE_STATES = {115, 116}
 

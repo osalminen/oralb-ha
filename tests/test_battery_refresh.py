@@ -883,7 +883,7 @@ class BatteryRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.c.mode = const.CONNECTION_MODE_LIVE
         self.c.charger = None
         self.c.async_start()
-        await self._feed(4)
+        await self._feed(3)
         self._assert_published_battery(23)
         self.assertTrue(self.client.is_connected)
         self.assertTrue(self.c.data["live"])

@@ -179,7 +179,7 @@ def test_unreliable_service_discovery_does_not_disable_face_capture(path, discov
 
 @pytest.mark.parametrize("path", ["quiet", "direct"])
 @pytest.mark.parametrize("change", ["same-client-new-services", "replacement-client"])
-def test_absence_is_reconsidered_after_services_or_client_are_rebuilt(path, change):
+def test_absence_persists_after_services_or_client_are_rebuilt(path, change):
     async def exercise():
         async with harness.brush() as h:
             h.client.services = services(face=False)
@@ -187,8 +187,8 @@ def test_absence_is_reconsidered_after_services_or_client_are_rebuilt(path, chan
             await stop_session(h, path)
             await h._advance(4)
             old_reads = len(face_reads(h))
-            # Rediscovery during the still-open result window must permit a
-            # new read; no coordinator/model-wide permanent blacklist.
+            # Corroborated absence is remembered for the coordinator lifetime,
+            # so rediscovery does not trigger new reads.
             if change == "replacement-client":
                 old = h.client
                 new = MagicMock()
@@ -211,8 +211,8 @@ def test_absence_is_reconsidered_after_services_or_client_are_rebuilt(path, chan
             await h._ready()
             await task
             await h._advance(20)
-            assert len(face_reads(h)) == old_reads + 1
-            assert h.c.data["last_session_display_face"] == "special_4"
+            assert len(face_reads(h)) == old_reads
+            assert h.c.data["last_session_display_face"] is None
 
     asyncio.run(exercise())
 
@@ -357,7 +357,7 @@ def add_face(table):
 
 
 @pytest.mark.parametrize("path", ["quiet", "direct"])
-def test_in_place_service_update_invalidates_previous_absence(path):
+def test_in_place_service_update_does_not_revive_remembered_absence(path):
     async def exercise():
         async with harness.brush() as h:
             table = services(face=False)
@@ -375,8 +375,8 @@ def test_in_place_service_update_invalidates_previous_absence(path):
                     h.c._pending_session_face_generation, h.client
                 )
             await h._advance(20)
-            assert len(face_reads(h)) == 2
-            assert h.c.data["last_session_display_face"] == "special_4"
+            assert len(face_reads(h)) == 1
+            assert h.c.data["last_session_display_face"] is None
 
     asyncio.run(exercise())
 
@@ -421,7 +421,7 @@ def test_service_change_during_missing_read_does_not_poison_new_discovery(path, 
     asyncio.run(exercise())
 
 
-def test_reconnect_reusing_client_and_service_objects_discards_negative_evidence():
+def test_reconnect_keeps_remembered_absence():
     async def exercise():
         async with harness.brush() as h:
             h.client.services = services(face=False)
@@ -440,8 +440,8 @@ def test_reconnect_reusing_client_and_service_objects_discards_negative_evidence
                 h.c._pending_session_face_generation, result
             )
             await h._advance(20)
-            assert len(face_reads(h)) == 2
-            assert h.c.data["last_session_display_face"] == "standard"
+            assert len(face_reads(h)) == 1
+            assert h.c.data["last_session_display_face"] is None
 
     asyncio.run(exercise())
 
@@ -482,5 +482,79 @@ def test_real_ff0a_notification_invalidates_previous_missing_table_evidence():
             await h._advance(20)
             assert len(face_reads(h)) == 2
             assert h.c.data["last_session_display_face"] == "standard"
+
+    asyncio.run(exercise())
+
+
+def _subscribe_client(h, *, face):
+    client = h.client
+    client.services = services(face=face)
+    client.is_connected = True
+    client.start_notify = MagicMock(side_effect=_async_none)
+    h.c._client = client
+    return client
+
+
+async def _async_none(*_args, **_kwargs):
+    return None
+
+
+def _face_subscribes(client):
+    return [c for c in client.start_notify.call_args_list
+            if c.args[0] == const.CHAR_SMILEY]
+
+
+def test_missing_ff0a_is_skipped_and_logged_once_across_connects(caplog):
+    async def exercise():
+        async with harness.brush() as h:
+            client = _subscribe_client(h, face=False)
+            h.responses[const.CHAR_SMILEY] = missing_face()
+            with caplog.at_level("DEBUG", logger=coordinator.__name__):
+                # First connect: a table lacking FF0A skips only this notify;
+                # the not-found read corroborates absence for the lifetime.
+                await h.c._async_subscribe(client)
+                assert not h.c._smiley_absent
+                await h.c._async_initial_reads(client)
+                assert h.c._smiley_absent
+                assert len(face_reads(h)) == 1
+                # Second connect: no notify, no read.
+                await h.c._async_subscribe(client)
+                await h.c._async_initial_reads(client)
+            assert _face_subscribes(client) == []
+            assert len(face_reads(h)) == 1
+            lines = [r for r in caplog.records if "FF0A not offered" in r.message]
+            assert len(lines) == 1
+
+    asyncio.run(exercise())
+
+
+def test_present_ff0a_still_subscribes_and_reads():
+    async def exercise():
+        async with harness.brush() as h:
+            client = _subscribe_client(h, face=True)
+            h.responses[const.CHAR_SMILEY] = b""
+            await h.c._async_subscribe(client)
+            await h.c._async_subscribe(client)
+            assert len(_face_subscribes(client)) == 2
+            await h.c._async_initial_reads(client)
+            assert len(face_reads(h)) == 1
+
+    asyncio.run(exercise())
+
+
+def test_ff0a_subscribe_timeout_is_not_cached():
+    async def exercise():
+        async with harness.brush() as h:
+            client = _subscribe_client(h, face=True)
+
+            async def stall(uuid, _callback):
+                if uuid == const.CHAR_SMILEY:
+                    raise TimeoutError()
+
+            client.start_notify = MagicMock(side_effect=stall)
+            await h.c._async_subscribe(client)
+            assert not h.c._smiley_absent
+            await h.c._async_subscribe(client)
+            assert len(_face_subscribes(client)) == 2
 
     asyncio.run(exercise())

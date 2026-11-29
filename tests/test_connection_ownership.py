@@ -895,7 +895,7 @@ def test_direct_mode_can_recover_from_a_stalled_subscription(uuid):
 
             h.client.start_notify = AsyncMock(side_effect=subscribe)
             c.async_start()
-            await h._feed(2, connectable=True)
+            await h._feed(3, connectable=True)
             assert stalled
             await h._advance(6)
 
@@ -934,7 +934,7 @@ def test_stalled_startup_value_cannot_hold_direct_mode_in_setup():
 
             h.read_hook = read
             c.async_start()
-            await h._feed(2, connectable=True)
+            await h._feed(3, connectable=True)
             await h._advance(const.SYNC_READ_TIMEOUT_SECONDS + 1)
             assert cancelled == [const.CHAR_STATUS_BLOB]
             assert h.client.is_connected
@@ -1162,5 +1162,178 @@ def test_reply_before_command_delimiter_cannot_satisfy_new_request(passthrough):
             else:
                 reply = await bridge._async_get(ChargerCommand.BRUSH_DATA)
                 assert reply.value["brush_mac"] == "AA:BB:CC:DD:EE:FF"
+
+    asyncio.run(exercise())
+
+
+def _live(h):
+    h.c.mode = const.CONNECTION_MODE_LIVE
+    h.c.charger = None
+    h.c.async_start()
+
+
+async def _drop_link(h):
+    h.client.is_connected = False
+    h.c._on_disconnect(h.client)
+    await h._ready()
+
+
+@pytest.mark.parametrize("state", [2, 4])
+def test_live_mode_never_connects_while_idle_or_charging(state):
+    async def exercise():
+        async with brush() as h:
+            _live(h)
+            await h._feed(state, connectable=True)
+            assert h.connections == []
+            for _ in range(4):
+                await h._advance(const.RECONNECT_INTERVAL_SECONDS)
+                await h._feed(state, connectable=True)
+            assert h.connections == []
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("state", [3, 8])
+def test_live_mode_connects_for_running_or_selection_menu(state):
+    async def exercise():
+        async with brush() as h:
+            _live(h)
+            await h._feed(state, connectable=True)
+            assert len(h.connections) == 1
+            assert h.c.data["live"]
+
+    asyncio.run(exercise())
+
+
+def test_live_mode_does_not_reconnect_after_idle_brush_drops_link():
+    async def exercise():
+        async with brush() as h:
+            _live(h)
+            await h._feed(3, connectable=True)
+            assert len(h.connections) == 1
+            await h._advance(5)
+            h.c._apply_state(2)  # the direct state notification reports idle
+            await _drop_link(h)
+            await h._advance(const.RECONNECT_INTERVAL_SECONDS * 4)
+            assert len(h.connections) == 1
+
+    asyncio.run(exercise())
+
+
+def test_live_mode_reconnects_when_link_drops_mid_session():
+    async def exercise():
+        async with brush() as h:
+            _live(h)
+            await h._feed(3, connectable=True)
+            assert len(h.connections) == 1
+            assert h.c.data["state_raw"] == 3
+            await _drop_link(h)
+            await h._advance(1)
+            assert len(h.connections) == 2
+
+    asyncio.run(exercise())
+
+
+def test_live_reconnect_loop_ignores_a_stale_running_state():
+    async def exercise():
+        async with brush() as h:
+            _live(h)
+            await h._feed(3, connectable=True)
+            assert len(h.connections) == 1
+            h.client.is_connected = False  # link lost without a callback
+            h.c._state_updated_at = (
+                h.clock.now - 2 * const.RECONNECT_INTERVAL_SECONDS - 1
+            )
+            await h._advance(const.RECONNECT_INTERVAL_SECONDS * 3)
+            assert len(h.connections) == 1
+
+    asyncio.run(exercise())
+
+
+def test_live_reconnect_loop_retries_a_fresh_running_state():
+    async def exercise():
+        async with brush() as h:
+            _live(h)
+            await h._feed(3, connectable=True)
+            h.client.is_connected = False  # link lost without a callback
+            await h._advance(const.RECONNECT_INTERVAL_SECONDS)
+            assert len(h.connections) == 2
+
+    asyncio.run(exercise())
+
+
+def test_charger_priority_mode_still_syncs_when_quiet():
+    async def exercise():
+        async with brush() as h:
+            h.c.async_start()
+            await h._feed(4, connectable=True)
+            assert len(h.connections) == 1
+
+    asyncio.run(exercise())
+
+
+def test_live_mode_reconnects_at_most_once_per_state_update():
+    async def exercise():
+        async with brush() as h:
+            _live(h)
+            await h._feed(3, connectable=True)
+            assert len(h.connections) == 1
+            await _drop_link(h)
+            await h._advance(1)
+            assert len(h.connections) == 2
+            # Second drop with no state update in between (session ended unseen).
+            await _drop_link(h)
+            await h._advance(const.RECONNECT_INTERVAL_SECONDS)
+            assert len(h.connections) == 2
+            await h._advance(const.RECONNECT_INTERVAL_SECONDS * 3)
+            assert len(h.connections) == 2
+
+    asyncio.run(exercise())
+
+
+def test_live_mode_fresh_state_update_allows_another_reconnect():
+    async def exercise():
+        async with brush() as h:
+            _live(h)
+            await h._feed(3, connectable=True)
+            await _drop_link(h)
+            await h._advance(1)
+            assert len(h.connections) == 2
+            h.c._apply_state(3)  # fresh state notification
+            await _drop_link(h)
+            await h._advance(1)
+            assert len(h.connections) == 3
+
+    asyncio.run(exercise())
+
+
+def test_live_mode_cached_startup_state_does_not_connect():
+    async def exercise():
+        async with brush() as h:
+            h.c.mode = const.CONNECTION_MODE_LIVE
+            h.c.charger = None
+            await h._feed(3, connectable=False)  # cached before startup
+            h.c.async_start()
+            await h._advance(const.RECONNECT_INTERVAL_SECONDS * 3)
+            assert h.connections == []
+
+    asyncio.run(exercise())
+
+
+def test_live_mode_reconnects_after_drop_late_in_a_running_session():
+    async def exercise():
+        async with brush() as h:
+            _live(h)
+            await h._feed(3, connectable=True)
+            assert len(h.connections) == 1
+            notify = await direct_callback(h, h.client, const.CHAR_BRUSH_TIME)
+            for seconds in range(10, 100, 10):
+                await h._advance(10)
+                notify(SimpleNamespace(uuid=const.CHAR_BRUSH_TIME),
+                       bytearray(((seconds >> 8) & 0xFF, seconds & 0xFF)))
+            assert h.c._state_updated_at > h.clock.now - 15
+            await _drop_link(h)
+            await h._advance(1)
+            assert len(h.connections) == 2
 
     asyncio.run(exercise())

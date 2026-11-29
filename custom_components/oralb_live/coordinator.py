@@ -52,6 +52,7 @@ from .const import (
     ADV_IDX_TIME_LO,
     ADV_IDX_TOTAL_SECTORS,
     AWAKE_STATES,
+    LIVE_CONNECT_STATES,
     BLE_NOTIFY_TIMEOUT_SECONDS,
     CHAR_AVAILABLE_MODES,
     CHAR_BRUSH_TIME,
@@ -303,6 +304,7 @@ class OralBLiveCoordinator:
         self._disconnect_task: asyncio.Task | None = None
         self._reconnect_task: asyncio.Task | None = None
         self._last_activity = 0.0
+        self._state_updated_at: float | None = None
         self._unsub_bluetooth: callback | None = None
         self._unsub_unavailable: callback | None = None
         self._unsub_midnight: callback | None = None
@@ -368,9 +370,16 @@ class OralBLiveCoordinator:
         self._last_smiley_sample_generation: int | None = None
         self._last_smiley_sample_source: str | None = None
         self._session_face_read_task: asyncio.Task | None = None
-        # Negative FF0A evidence belongs to one client/service discovery, not
-        # a model or protocol. Weak keys do not retain discarded BLE clients.
+        # Per-client/service-table check: a table without FF0A skips the
+        # notify and, once a read is answered "not found", the reads. Weak keys
+        # do not retain discarded BLE clients.
         self._missing_smiley_services: WeakKeyDictionary = WeakKeyDictionary()
+        # Set only by a read-corroborated "not found" on a table lacking FF0A;
+        # remembered until the integration reloads. A real FF0A notification
+        # clears it.
+        self._smiley_absent = False
+        # _state_updated_at value for which a reconnect was already made.
+        self._reconnected_for_state_at: float | None = None
         # Keep session-edge tracking separate from the displayed last-known
         # state.  A cached advertisement may seed the latter after restart,
         # but must not consume the next genuine state transition.
@@ -613,7 +622,7 @@ class OralBLiveCoordinator:
         if self._stopping or not track_session:
             return
         if self.mode == CONNECTION_MODE_LIVE:
-            if state_raw in AWAKE_STATES:
+            if state_raw in LIVE_CONNECT_STATES:
                 self._schedule_connect()
         else:
             # Charger priority: never compete for the slot. Note that a
@@ -949,6 +958,12 @@ class OralBLiveCoordinator:
         for char_uuid in OPTIONAL_NOTIFY_CHARS:
             if not self._owns_client(client):
                 return
+            if char_uuid == CHAR_SMILEY:
+                if self._smiley_absent:
+                    continue
+                if self._absent_smiley_services(client) is not None:
+                    # This client's table lacks FF0A; not a lifetime verdict.
+                    continue
             try:
                 async with asyncio.timeout(BLE_NOTIFY_TIMEOUT_SECONDS):
                     await client.start_notify(char_uuid, receive)
@@ -1370,7 +1385,14 @@ class OralBLiveCoordinator:
         ):
             self._mark_direct_sample(uuid)
         if uuid == CHAR_BRUSH_TIME and len(payload) >= 2:
+            previous_time = self.data.get("time")
             self.data["time"] = _decode_time(payload[0], payload[1])
+            if (
+                self.data.get("state_raw") == RUNNING_STATE
+                and (previous_time is None or self.data["time"] > previous_time)
+            ):
+                # Forward timer progress proves the running state is current.
+                self._state_updated_at = time.monotonic()
             self._track_session_time(self.data["time"], confirm_session=True)
             self._update_pacer_progress()
         elif uuid == CHAR_STATE and payload:
@@ -1397,6 +1419,7 @@ class OralBLiveCoordinator:
                 self._mark_maintenance_sync_success()
         elif uuid == CHAR_SMILEY:
             # A real notification contradicts earlier missing-table evidence.
+            self._smiley_absent = False
             if self._client is not None:
                 self._missing_smiley_services.pop(self._client, None)
             self._apply_smiley(payload, source=DATA_SOURCE_DIRECT)
@@ -2189,8 +2212,9 @@ class OralBLiveCoordinator:
 
         A lazy/failed discovery or an all-missing table cannot establish an
         optional capability. Require both mandatory state and battery entries.
-        This alone is not enough to suppress reads: a matching not-found
-        error from that same table must corroborate the absence first.
+        This skips the notify for this client only. Suppressing reads (and
+        the lifetime flag) needs a matching not-found error from that same
+        table to corroborate the absence first.
         """
         try:
             services = client.services
@@ -2207,8 +2231,18 @@ class OralBLiveCoordinator:
             pass
         return None
 
+    def _mark_smiley_absent(self) -> None:
+        if not self._smiley_absent:
+            self._smiley_absent = True
+            _LOGGER.debug(
+                "%s: FF0A not offered by this brush; skipping smiley notify/read",
+                self.name,
+            )
+
     def _smiley_is_unavailable(self, client: BleakClientWithServiceCache) -> bool:
         """Revalidate negative evidence, including in-place table changes."""
+        if self._smiley_absent:
+            return True
         services = self._absent_smiley_services(client)
         if services is not None and self._missing_smiley_services.get(client) is services:
             return True
@@ -2248,6 +2282,7 @@ class OralBLiveCoordinator:
                 and self._absent_smiley_services(client) is absent_services
             ):
                 self._missing_smiley_services[client] = absent_services
+                self._mark_smiley_absent()
             _LOGGER.debug("%s: %s read failed: %s", self.name, label, err)
             return None
 
@@ -2619,6 +2654,9 @@ class OralBLiveCoordinator:
         previous_tracked = self._tracked_state_raw
         was_recent_tail_candidate = self._late_continuation_candidate is not None
         self.data["state_raw"] = raw
+        if track_session:
+            # A cached startup seed can be minutes old; it is not fresh.
+            self._state_updated_at = time.monotonic()
         self.data["state"] = STATES.get(raw, f"unknown_state_{raw}")
 
         session_states = (
@@ -3797,11 +3835,10 @@ class OralBLiveCoordinator:
     async def _reconnect_loop(self) -> None:
         """Live mode: keep trying to hold the connection.
 
-        The brush has a single connection slot and stops advertising
-        while any client holds it, so advertisement callbacks alone
-        cannot trigger reconnects. It also drops idle clients after
-        ~30 s of its own accord; _on_disconnect reconnects immediately
-        when that happens, and this loop is the backstop.
+        Only a fresh running/selection-menu state connects (see
+        LIVE_CONNECT_STATES); the brush drops idle clients after ~30 s,
+        so reconnecting while idle would loop. This is the backstop for
+        a session whose advertisement was missed.
         """
         try:
             while not self._stopping:
@@ -3810,8 +3847,10 @@ class OralBLiveCoordinator:
                     return
                 if self._client and self._client.is_connected:
                     continue
-                if self.data.get("state_raw") in RELEASE_STATES:
+                if not self._live_reconnect_allowed():
+                    # Stale or idle state, or already retried for this update.
                     continue
+                self._reconnected_for_state_at = self._state_updated_at
                 self._schedule_connect()
         except asyncio.CancelledError:
             pass
@@ -3857,10 +3896,22 @@ class OralBLiveCoordinator:
         self._push()
         if (
             self.mode == CONNECTION_MODE_LIVE
-            and self.data.get("state_raw") not in RELEASE_STATES
+            and self._live_reconnect_allowed()
         ):
+            # Mid-session drop only; an idle brush drops us by itself.
             # _async_connect waits for this client's backend cleanup first.
+            self._reconnected_for_state_at = self._state_updated_at
             self._schedule_connect()
+
+    def _live_reconnect_allowed(self) -> bool:
+        """Fresh session state, and no reconnect yet for this state update."""
+        updated = self._state_updated_at
+        return (
+            self.data.get("state_raw") in LIVE_CONNECT_STATES
+            and updated is not None
+            and time.monotonic() - updated <= 2 * RECONNECT_INTERVAL_SECONDS
+            and updated != self._reconnected_for_state_at
+        )
 
     def _cancel_direct_task(self, attribute: str) -> None:
         task = getattr(self, attribute)
