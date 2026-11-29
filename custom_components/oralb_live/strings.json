@@ -52,5 +52,37 @@
         "live": "Home Assistant direct — uses the brush connection for the fastest notifications; the iO Sense display and phone app cannot use the brush simultaneously"
       }
     }
+  },
+  "entity": {
+    "sensor": {
+      "brushing_zone": {
+        "name": "Brushing zone",
+        "state": {
+          "upper_right": "Upper right",
+          "upper_left": "Upper left",
+          "lower_right": "Lower right",
+          "lower_left": "Lower left",
+          "upper_front": "Upper front",
+          "lower_front": "Lower front",
+          "upper_right_outer": "Upper right outer",
+          "upper_right_chewing": "Upper right chewing",
+          "upper_right_inner": "Upper right inner",
+          "upper_left_outer": "Upper left outer",
+          "upper_left_chewing": "Upper left chewing",
+          "upper_left_inner": "Upper left inner",
+          "lower_right_outer": "Lower right outer",
+          "lower_right_chewing": "Lower right chewing",
+          "lower_right_inner": "Lower right inner",
+          "lower_left_outer": "Lower left outer",
+          "lower_left_chewing": "Lower left chewing",
+          "lower_left_inner": "Lower left inner",
+          "upper_front_outer": "Upper front outer",
+          "upper_front_inner": "Upper front inner",
+          "lower_front_outer": "Lower front outer",
+          "lower_front_inner": "Lower front inner",
+          "out_of_mouth": "Out of mouth"
+        }
+      }
+    }
   }
 }

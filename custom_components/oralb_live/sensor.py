@@ -48,6 +48,18 @@ from .const import (
 )
 from .coordinator import OralBLiveCoordinator
 from .protocol import oscillation_angle_degrees
+from .zone_model import OUT_OF_MOUTH, ZONES_6, ZONES_16
+
+# Keys of the restorable per-session zone summary on the Last session sensor.
+LAST_SESSION_ZONE_KEYS = (
+    "zone_layout",
+    "zone_source",
+    "zone_seconds",
+    "zone_coverage_pct",
+    "zone_target_seconds",
+    "zone_high_pressure_seconds",
+    "coverage_pct",
+)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -439,6 +451,22 @@ async def async_setup_entry(
     async_add_entities(
         OralBLiveSensor(coordinator, description) for description in SENSORS
     )
+    if coordinator._zone_model_path:
+        zones = ZONES_16 if coordinator._zone_layout == "16" else ZONES_6
+        async_add_entities(
+            [
+                OralBZoneSensor(
+                    coordinator,
+                    OralBSensorDescription(
+                        key="brushing_zone",
+                        translation_key="brushing_zone",
+                        data_key="brushing_zone",
+                        device_class=SensorDeviceClass.ENUM,
+                        options=[*zones, OUT_OF_MOUTH],
+                    ),
+                )
+            ]
+        )
     charger_added = False
 
     @callback
@@ -619,6 +647,15 @@ class OralBLiveSensor(SensorEntity, RestoreEntity):
                 for key, value in restored_attributes.items():
                     if value is not None and self.coordinator.data.get(key) is None:
                         self.coordinator.data[key] = value
+                restored_zones = {
+                    key: last.attributes[key]
+                    for key in LAST_SESSION_ZONE_KEYS
+                    if last.attributes.get(key) is not None
+                }
+                if restored_zones and not self.coordinator.data.get(
+                    "last_session_zones"
+                ):
+                    self.coordinator.data["last_session_zones"] = restored_zones
             if self.entity_description.key == "sessions_today":
                 self.coordinator.restore_sessions_today(
                     int(self._attr_native_value),
@@ -678,6 +715,16 @@ class OralBLiveSensor(SensorEntity, RestoreEntity):
                 "session_id": data.get("last_session_id"),
                 "source": data.get("last_session_source"),
             }
+            if zones := data.get("last_session_zones"):
+                self._attr_extra_state_attributes.update(
+                    {
+                        key: zones[key]
+                        for key in LAST_SESSION_ZONE_KEYS
+                        if key in zones
+                    }
+                )
+        elif self.entity_description.key == "brushing_zone":
+            self._attr_extra_state_attributes = dict(data.get("zone_live") or {})
         if self.entity_description.key == "toothbrush_state":
             identity = (
                 data.get("model_name"),
@@ -792,6 +839,11 @@ class OralBLiveSensor(SensorEntity, RestoreEntity):
         if self.entity_description.restore:
             # Restored values stay readable even before fresh brush data arrives.
             return True
+        if (
+            self.entity_description.key == "brushing_zone"
+            and self.coordinator.data.get("zone_status") != "ready"
+        ):
+            return False
         available, _assumed = resolve_toothbrush_entity_availability(
             self.coordinator.available, self._attr_native_value is not None
         )
@@ -803,6 +855,21 @@ class OralBLiveSensor(SensorEntity, RestoreEntity):
             self.coordinator.available, self._attr_native_value is not None
         )
         return assumed
+
+
+class OralBZoneSensor(OralBLiveSensor):
+    """The live brushing-zone sensor of the zone estimator."""
+
+    # Live per-zone maps change every update and would bloat the recorder.
+    # The Last session sensor keeps its zone summary recorded.
+    _unrecorded_attributes = frozenset(
+        {
+            "zone_seconds",
+            "zone_coverage_pct",
+            "zone_target_seconds",
+            "zone_high_pressure_seconds",
+        }
+    )
 
 
 class IOSenseSensor(SensorEntity):
