@@ -23,3 +23,6 @@ pyobjc-core==9.2; sys_platform == "darwin"
 pyobjc-framework-Cocoa==9.2; sys_platform == "darwin"
 pyobjc-framework-CoreBluetooth==9.2; sys_platform == "darwin"
 pyobjc-framework-libdispatch==9.2; sys_platform == "darwin"
+
+# Zone model runner (imported lazily by the integration).
+numpy==1.26.4
