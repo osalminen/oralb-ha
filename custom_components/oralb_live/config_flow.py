@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import voluptuous as vol
@@ -21,6 +22,7 @@ from homeassistant.helpers.selector import (
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
+    TextSelector,
 )
 
 from .const import (
@@ -28,14 +30,20 @@ from .const import (
     CONF_CONNECTION_MODE,
     CONF_MOTION_RECORDING,
     CONF_POSITION_TRACKING,
+    CONF_ZONE_LAYOUT,
+    CONF_ZONE_MODEL_PATH,
     CONNECTION_MODE_CHARGER,
     CONNECTION_MODE_LIVE,
     DEFAULT_CONNECTION_MODE,
     DEFAULT_MOTION_RECORDING,
     DEFAULT_POSITION_TRACKING,
+    DEFAULT_ZONE_LAYOUT,
+    DEFAULT_ZONE_MODEL_PATH,
     DOMAIN,
     MODEL_NAMES,
     ORALB_MANUFACTURER_ID,
+    ZONE_LAYOUT_6,
+    ZONE_LAYOUT_16,
     brush_device_name,
 )
 
@@ -144,6 +152,23 @@ class OralBLiveConfigFlow(ConfigFlow, domain=DOMAIN):
         )
 
 
+def _zone_model_path_ok(config_dir: str, raw: str) -> bool:
+    """Blocking check: raw is an existing .npz file inside config_dir."""
+    try:
+        base = Path(config_dir).resolve(strict=True)
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = base / candidate
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return (
+        resolved.is_relative_to(base)
+        and resolved.is_file()
+        and resolved.suffix.lower() == ".npz"
+    )
+
+
 class OralBLiveOptionsFlow(OptionsFlow):
     """Options: pick who wins the brush's single connection slot."""
 
@@ -151,8 +176,17 @@ class OralBLiveOptionsFlow(OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Manage the options."""
+        errors: dict[str, str] = {}
         if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
+            user_input = dict(user_input)
+            path = str(user_input.get(CONF_ZONE_MODEL_PATH, "")).strip()
+            if CONF_ZONE_MODEL_PATH in user_input:
+                user_input[CONF_ZONE_MODEL_PATH] = path
+            if not path or await self.hass.async_add_executor_job(
+                _zone_model_path_ok, self.hass.config.config_dir, path
+            ):
+                return self.async_create_entry(title="", data=user_input)
+            errors[CONF_ZONE_MODEL_PATH] = "invalid_zone_model_path"
         options = self.config_entry.options
         current = options.get(CONF_CONNECTION_MODE, DEFAULT_CONNECTION_MODE)
         return self.async_show_form(
@@ -181,6 +215,23 @@ class OralBLiveOptionsFlow(OptionsFlow):
                             CONF_MOTION_RECORDING, DEFAULT_MOTION_RECORDING
                         ),
                     ): bool,
+                    vol.Optional(
+                        CONF_ZONE_MODEL_PATH,
+                        default=options.get(
+                            CONF_ZONE_MODEL_PATH, DEFAULT_ZONE_MODEL_PATH
+                        ),
+                    ): TextSelector(),
+                    vol.Required(
+                        CONF_ZONE_LAYOUT,
+                        default=options.get(CONF_ZONE_LAYOUT, DEFAULT_ZONE_LAYOUT),
+                    ): SelectSelector(
+                        SelectSelectorConfig(
+                            options=[ZONE_LAYOUT_6, ZONE_LAYOUT_16],
+                            translation_key="zone_layout",
+                            mode=SelectSelectorMode.LIST,
+                        )
+                    ),
                 }
             ),
+            errors=errors,
         )

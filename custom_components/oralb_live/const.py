@@ -62,6 +62,15 @@ MOTION_LOG_DIR = "oralb_live_motion"
 # Brushes known to have position detection (more may follow).
 POSITION_MODEL_IDS = frozenset({53})
 
+# Optional zone estimation: path to a model file (.npz) inside the HA config
+# dir; empty means off. The layout is the number of mouth zones reported.
+CONF_ZONE_MODEL_PATH = "zone_model_path"
+DEFAULT_ZONE_MODEL_PATH = ""
+CONF_ZONE_LAYOUT = "zone_layout"
+ZONE_LAYOUT_6 = "6"
+ZONE_LAYOUT_16 = "16"
+DEFAULT_ZONE_LAYOUT = ZONE_LAYOUT_6
+
 DATA_SOURCE_ADVERTISEMENT = "advertisement"
 DATA_SOURCE_CHARGER = "charger_bridge"
 DATA_SOURCE_DIRECT = "direct_brush"

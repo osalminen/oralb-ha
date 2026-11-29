@@ -10,9 +10,13 @@ from .const import (
     CONF_CONNECTION_MODE,
     CONF_MOTION_RECORDING,
     CONF_POSITION_TRACKING,
+    CONF_ZONE_LAYOUT,
+    CONF_ZONE_MODEL_PATH,
     DEFAULT_CONNECTION_MODE,
     DEFAULT_MOTION_RECORDING,
     DEFAULT_POSITION_TRACKING,
+    DEFAULT_ZONE_LAYOUT,
+    DEFAULT_ZONE_MODEL_PATH,
     DOMAIN,
 )
 from .coordinator import OralBLiveCoordinator
@@ -35,6 +39,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         motion_recording=entry.options.get(
             CONF_MOTION_RECORDING, DEFAULT_MOTION_RECORDING
         ),
+        zone_model_path=entry.options.get(
+            CONF_ZONE_MODEL_PATH, DEFAULT_ZONE_MODEL_PATH
+        ),
+        zone_layout=entry.options.get(CONF_ZONE_LAYOUT, DEFAULT_ZONE_LAYOUT),
     )
     coordinator.async_start()
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator

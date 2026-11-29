@@ -195,8 +195,12 @@ class OralBLiveCoordinator:
         *,
         position_tracking: bool = False,
         motion_recording: bool = False,
+        zone_model_path: str = "",
+        zone_layout: str = "6",
     ) -> None:
         self.hass = hass
+        self._zone_model_path = zone_model_path
+        self._zone_layout = zone_layout
         self._position_tracking = position_tracking or motion_recording
         self._motion_recording = motion_recording
         self.address = address

@@ -23,16 +23,29 @@
         "data": {
           "connection_mode": "Connection mode",
           "position_tracking": "Position tracking (experimental)",
-          "motion_recording": "Record motion data (local files)"
+          "motion_recording": "Record motion data (local files)",
+          "zone_model_path": "Zone model file",
+          "zone_layout": "Zone layout"
         },
         "data_description": {
           "position_tracking": "Live mode only. Subscribes to the brush's motion stream and logs its rate at debug level.",
-          "motion_recording": "Live mode only. Saves raw motion frames per brushing session to oralb_live_motion/ in your Home Assistant config folder. Old files are deleted automatically (max 50 files / 50 MB). Turns on position tracking."
+          "motion_recording": "Live mode only. Saves raw motion frames per brushing session to oralb_live_motion/ in your Home Assistant config folder. Old files are deleted automatically (max 50 files / 50 MB). Turns on position tracking.",
+          "zone_model_path": "Optional. Path to a zone model file (.npz) inside the Home Assistant config folder. Leave empty to turn zone estimation off.",
+          "zone_layout": "Number of mouth zones the model reports: 6 or 16."
         }
       }
+    },
+    "error": {
+      "invalid_zone_model_path": "The file must be an existing .npz file inside the Home Assistant config folder."
     }
   },
   "selector": {
+    "zone_layout": {
+      "options": {
+        "6": "6 zones",
+        "16": "16 zones"
+      }
+    },
     "connection_mode": {
       "options": {
         "charger_priority": "Charger/app compatible (recommended) — automatically uses a paired iO Sense as a local live-data bridge and falls back safely when no charger is available",
