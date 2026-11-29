@@ -13,6 +13,7 @@ import logging
 import time
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -61,6 +62,7 @@ from .const import (
     CHAR_RING_COLOR,
     CHAR_RTC,
     CHAR_SECTOR,
+    CHAR_SENSOR_DATA,
     CHAR_SESSION_DATA,
     CHAR_SMILEY,
     CHAR_STATE,
@@ -77,11 +79,13 @@ from .const import (
     MIN_PASSIVE_SESSION_SECONDS,
     MODEL_NAMES,
     MODES,
+    MOTION_LOG_DIR,
     NOTIFY_CHARS,
     OPTIONAL_NOTIFY_CHARS,
     ORALB_MANUFACTURER_ID,
     PASSIVE_SESSION_ACTIVE_STATES,
     PERIODIC_SYNC_INTERVAL_SECONDS,
+    POSITION_MODEL_IDS,
     PRESSURE_STATES,
     RECONNECT_INTERVAL_SECONDS,
     REFILL_STATES,
@@ -115,6 +119,7 @@ from .const import (
     SYNC_STATES,
     brush_firmware_version,
 )
+from .motion_log import MotionRecorder, MotionStats
 from .protocol import (
     advance_pacer_progress,
     advance_session_timer_evidence,
@@ -126,6 +131,7 @@ from .protocol import (
     derive_pacer_progress,
     parse_available_modes,
     parse_battery_status,
+    parse_comino_sensor_snapshot,
     parse_device_info,
     parse_pacer,
     parse_pressure_sample,
@@ -180,8 +186,19 @@ class _SyncOutcome:
 class OralBLiveCoordinator:
     """Owns all brush state and the BLE connection lifecycle."""
 
-    def __init__(self, hass: HomeAssistant, address: str, name: str, mode: str) -> None:
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        address: str,
+        name: str,
+        mode: str,
+        *,
+        position_tracking: bool = False,
+        motion_recording: bool = False,
+    ) -> None:
         self.hass = hass
+        self._position_tracking = position_tracking or motion_recording
+        self._motion_recording = motion_recording
         self.address = address
         self.name = name
         self.mode = mode
@@ -270,6 +287,22 @@ class OralBLiveCoordinator:
         self._unsub_unavailable: callback | None = None
         self._unsub_midnight: callback | None = None
         self._stopping = False
+        # --- FF0D motion stream (opt-in position tracking / recording) ---
+        self._motion_stats = MotionStats(time.monotonic())
+        self._motion_recorder: MotionRecorder | None = None
+        self._motion_frames_logged = 0
+        self._motion_errors_logged = 0
+        self._motion_last_summary = 0.0
+        self._motion_recording_t0 = 0.0
+        self._motion_recording_opened = 0.0
+        self._motion_rec_state = "idle"
+        self._motion_rec_gen = 0
+        self._motion_io_lock = asyncio.Lock()
+        self._motion_tasks: set[asyncio.Task] = set()
+        self._motion_subscribed = False
+        self._position_model_noted = False
+        self._motion_flush_task: asyncio.Task | None = None
+        self._motion_last_flush = 0.0
         # --- session tracking (live mode / passive adverts) ---
         self._session_active = False
         self._session_confirmed = False
@@ -428,6 +461,7 @@ class OralBLiveCoordinator:
         # Do not lose an already stopped session merely because the integration
         # is being reloaded during its pause grace period.
         self._finalize_pending_session()
+        await self._async_motion_shutdown()
         for task in (
             self._connect_task,
             self._disconnect_task,
@@ -864,6 +898,7 @@ class OralBLiveCoordinator:
                 if self._client is client:
                     await self._async_disconnect()
                 return
+            self._check_position_model()
             self._direct_available = True
             self.data["live"] = True
             self.data["data_source"] = DATA_SOURCE_DIRECT
@@ -894,6 +929,211 @@ class OralBLiveCoordinator:
                     char_uuid[4:8],
                     err,
                 )
+        if not self._position_tracking or not self._owns_client(client):
+            return
+
+        def receive_motion(_char: BleakGATTCharacteristic, payload: bytearray) -> None:
+            if self._owns_client(client):
+                self._on_motion_notify(payload)
+
+        try:
+            async with asyncio.timeout(BLE_NOTIFY_TIMEOUT_SECONDS):
+                await client.start_notify(CHAR_SENSOR_DATA, receive_motion)
+        except (BleakError, TimeoutError) as err:
+            _LOGGER.debug(
+                "%s: FF0D motion notifications unavailable: %s", self.name, err
+            )
+            return
+        now = time.monotonic()
+        self._motion_stats = MotionStats(now)
+        self._motion_frames_logged = 0
+        self._motion_errors_logged = 0
+        self._motion_last_summary = now
+        self._motion_subscribed = True
+        _LOGGER.debug("%s: FF0D motion notifications subscribed", self.name)
+
+    def _check_position_model(self) -> None:
+        """Note once whether the connected model is known to support positions."""
+        model_id = self.data.get("model_id")
+        if not self._position_tracking or model_id is None or self._position_model_noted:
+            return
+        self._position_model_noted = True
+        if model_id in POSITION_MODEL_IDS:
+            _LOGGER.debug("%s: position detection supported by model %s", self.name, model_id)
+        else:
+            _LOGGER.info(
+                "Position tracking enabled, but model %s is not known to support "
+                "position detection",
+                model_id,
+            )
+
+    def _on_motion_notify(self, payload: bytearray) -> None:
+        """Handle one FF0D frame. Cheap, and never raises."""
+        try:
+            now = time.monotonic()
+            raw = bytes(payload)
+            try:
+                records = parse_comino_sensor_snapshot(raw)
+            except ValueError:
+                records = None
+                self._motion_stats.add_error(now)
+                self._motion_errors_logged += 1
+                if self._motion_errors_logged <= 5 and _LOGGER.isEnabledFor(logging.DEBUG):
+                    _LOGGER.debug("%s: bad FF0D frame: %s", self.name, raw.hex())
+            else:
+                self._motion_stats.add(now, records)
+                self._motion_frames_logged += 1
+                if self._motion_frames_logged <= 10 and _LOGGER.isEnabledFor(logging.DEBUG):
+                    _LOGGER.debug("%s: FF0D frame: %s", self.name, raw.hex())
+            recorder = self._motion_recorder
+            if recorder is not None and self._motion_rec_state == "recording":
+                recorder.add_frame(now - self._motion_recording_t0, raw, records)
+                self._maybe_flush_motion(now)
+            if now - self._motion_last_summary >= 10.0:
+                self._motion_last_summary = now
+                if _LOGGER.isEnabledFor(logging.DEBUG):
+                    _LOGGER.debug("FF0D motion: %s", self._motion_stats.summary(now))
+        except Exception:  # noqa: BLE001 - diagnostics must never break notifications
+            _LOGGER.debug("%s: FF0D frame handling failed", self.name, exc_info=True)
+
+    def _track_motion_task(self, coro: Any, name: str) -> asyncio.Task:
+        task = self.hass.async_create_background_task(coro, name)
+        self._motion_tasks.add(task)
+        task.add_done_callback(self._motion_tasks.discard)
+        return task
+
+    def _maybe_flush_motion(self, now: float) -> None:
+        if self._motion_rec_state != "recording":
+            return
+        recorder = self._motion_recorder
+        if recorder is None:
+            return
+        if now - self._motion_recording_opened > 900.0:
+            # Safety cap: a recording never stays open for more than 15 minutes.
+            self._schedule_motion_recording_stop()
+            return
+        task = self._motion_flush_task
+        if (
+            (task is not None and not task.done())
+            or now - self._motion_last_flush < 2.0
+            or recorder.pending_count() == 0
+        ):
+            return
+        self._motion_last_flush = now
+        self._motion_flush_task = self._track_motion_task(
+            self._async_motion_flush(recorder), "oralb_live_motion_flush"
+        )
+
+    async def _async_motion_flush(self, recorder: MotionRecorder) -> None:
+        async with self._motion_io_lock:
+            lines = recorder.take_pending()
+            if lines and recorder.active:
+                await self.hass.async_add_executor_job(recorder.write_lines, lines)
+
+    def _schedule_motion_recording_start(self) -> None:
+        if (
+            not self._motion_recording
+            or self._stopping
+            or self._motion_rec_state not in ("idle", "closing")
+        ):
+            return
+        self._motion_rec_state = "starting"
+        self._motion_rec_gen += 1
+        gen = self._motion_rec_gen
+        task = self._track_motion_task(
+            self._async_motion_recording_start(gen), "oralb_live_motion_start"
+        )
+        # A task cancelled before its first step never runs its own cleanup.
+        task.add_done_callback(lambda _t: self._motion_start_ended(gen))
+
+    def _motion_start_ended(self, gen: int) -> None:
+        if self._motion_rec_gen == gen and self._motion_rec_state == "starting":
+            self._motion_rec_state = "idle"
+
+    async def _async_motion_recording_start(self, gen: int) -> None:
+        # Waits for a pending close of the previous recording via the lock.
+        recording = False
+        try:
+            async with self._motion_io_lock:
+                if self._motion_rec_gen != gen or self._stopping:
+                    return
+                try:
+                    if self._motion_recorder is None:
+                        self._motion_recorder = MotionRecorder(
+                            Path(self.hass.config.path(MOTION_LOG_DIR))
+                        )
+                    recorder = self._motion_recorder
+                    metadata = {
+                        "model_id": self.data.get("model_id"),
+                        "protocol_version": self.data.get("protocol_version"),
+                        "firmware": self.data.get("firmware_version"),
+                        "mode": self.mode,
+                    }
+                    await self.hass.async_add_executor_job(
+                        recorder.open_session, dt_util.utcnow(), metadata
+                    )
+                except OSError as err:
+                    _LOGGER.warning("Motion recording could not start: %s", err)
+                    return
+                if self._motion_rec_gen != gen or self._stopping:
+                    # Superseded or shutting down while opening: close it again.
+                    await self.hass.async_add_executor_job(
+                        recorder.close_session, recorder.take_pending(), {}
+                    )
+                    return
+                now = time.monotonic()
+                self._motion_stats = MotionStats(now)
+                self._motion_recording_t0 = now
+                self._motion_recording_opened = now
+                self._motion_last_flush = now
+                self._motion_rec_state = "recording"
+                recording = True
+        finally:
+            if (
+                not recording
+                and self._motion_rec_gen == gen
+                and self._motion_rec_state == "starting"
+            ):
+                self._motion_rec_state = "idle"
+
+    def _schedule_motion_recording_stop(self) -> None:
+        if self._motion_rec_state not in ("starting", "recording"):
+            return
+        # Synchronous, so no frame, flush or cap check can schedule a second stop.
+        self._motion_rec_state = "closing"
+        self._motion_rec_gen += 1
+        self._track_motion_task(
+            self._async_motion_recording_stop(self._motion_rec_gen),
+            "oralb_live_motion_stop",
+        )
+
+    async def _async_motion_recording_stop(self, gen: int) -> None:
+        try:
+            async with self._motion_io_lock:
+                recorder = self._motion_recorder
+                if recorder is None or not recorder.active:
+                    return
+                summary = self._motion_stats.summary(time.monotonic())
+                _LOGGER.debug("%s: FF0D motion final: %s", self.name, summary)
+                await self.hass.async_add_executor_job(
+                    recorder.close_session, recorder.take_pending(), summary
+                )
+        finally:
+            if self._motion_rec_state == "closing" and self._motion_rec_gen == gen:
+                self._motion_rec_state = "idle"
+
+    async def _async_motion_shutdown(self) -> None:
+        self._schedule_motion_recording_stop()
+        tasks = set(self._motion_tasks)
+        if not tasks:
+            return
+        _done, pending = await asyncio.wait(tasks, timeout=10.0)
+        if pending:
+            _LOGGER.debug(
+                "%s: %d motion recording task(s) still pending at shutdown",
+                self.name,
+                len(pending),
+            )
 
     async def _async_initial_reads(self, client: BleakClientWithServiceCache) -> None:
         async def read(
@@ -2492,6 +2732,7 @@ class OralBLiveCoordinator:
             return False
         self._cancel_session_finalize()
         self._pending_session = None
+        self._schedule_motion_recording_stop()
 
         was_counted = pending.counted
         self._count_session_for_today(
@@ -2660,6 +2901,8 @@ class OralBLiveCoordinator:
         else:
             self._invalidate_session_display_face_capture(advance_generation=True)
         self._session_active = True
+        if self._motion_recording and self._motion_subscribed:
+            self._schedule_motion_recording_start()
         self._session_confirmed = confirmed
         self._last_passive_session_at = None
         self._passive_reset_baseline = None
@@ -3412,6 +3655,13 @@ class OralBLiveCoordinator:
 
     def _detach_direct_client(self) -> None:
         client, self._client = self._client, None
+        self._motion_subscribed = False
+        if self._position_tracking and client is not None:
+            _LOGGER.debug(
+                "%s: FF0D motion at disconnect: %s",
+                self.name,
+                self._motion_stats.summary(time.monotonic()),
+            )
         self._cancel_session_display_face_read()
         self._cancel_direct_task("_disconnect_task")
         self._cancel_direct_task("_watchdog_task")

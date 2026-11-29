@@ -26,9 +26,13 @@ from homeassistant.helpers.selector import (
 from .const import (
     ADV_IDX_MODEL,
     CONF_CONNECTION_MODE,
+    CONF_MOTION_RECORDING,
+    CONF_POSITION_TRACKING,
     CONNECTION_MODE_CHARGER,
     CONNECTION_MODE_LIVE,
     DEFAULT_CONNECTION_MODE,
+    DEFAULT_MOTION_RECORDING,
+    DEFAULT_POSITION_TRACKING,
     DOMAIN,
     MODEL_NAMES,
     ORALB_MANUFACTURER_ID,
@@ -149,9 +153,8 @@ class OralBLiveOptionsFlow(OptionsFlow):
         """Manage the options."""
         if user_input is not None:
             return self.async_create_entry(title="", data=user_input)
-        current = self.config_entry.options.get(
-            CONF_CONNECTION_MODE, DEFAULT_CONNECTION_MODE
-        )
+        options = self.config_entry.options
+        current = options.get(CONF_CONNECTION_MODE, DEFAULT_CONNECTION_MODE)
         return self.async_show_form(
             step_id="init",
             data_schema=vol.Schema(
@@ -165,7 +168,19 @@ class OralBLiveOptionsFlow(OptionsFlow):
                             translation_key="connection_mode",
                             mode=SelectSelectorMode.LIST,
                         )
-                    )
+                    ),
+                    vol.Required(
+                        CONF_POSITION_TRACKING,
+                        default=options.get(
+                            CONF_POSITION_TRACKING, DEFAULT_POSITION_TRACKING
+                        ),
+                    ): bool,
+                    vol.Required(
+                        CONF_MOTION_RECORDING,
+                        default=options.get(
+                            CONF_MOTION_RECORDING, DEFAULT_MOTION_RECORDING
+                        ),
+                    ): bool,
                 }
             ),
         )

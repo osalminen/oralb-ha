@@ -6,7 +6,15 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS, Platform
 from homeassistant.core import HomeAssistant
 
-from .const import CONF_CONNECTION_MODE, DEFAULT_CONNECTION_MODE, DOMAIN
+from .const import (
+    CONF_CONNECTION_MODE,
+    CONF_MOTION_RECORDING,
+    CONF_POSITION_TRACKING,
+    DEFAULT_CONNECTION_MODE,
+    DEFAULT_MOTION_RECORDING,
+    DEFAULT_POSITION_TRACKING,
+    DOMAIN,
+)
 from .coordinator import OralBLiveCoordinator
 
 PLATFORMS: list[Platform] = [Platform.SENSOR]
@@ -16,7 +24,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Oral-B Live from a config entry."""
     address: str = entry.data[CONF_ADDRESS]
     mode: str = entry.options.get(CONF_CONNECTION_MODE, DEFAULT_CONNECTION_MODE)
-    coordinator = OralBLiveCoordinator(hass, address, entry.title, mode)
+    coordinator = OralBLiveCoordinator(
+        hass,
+        address,
+        entry.title,
+        mode,
+        position_tracking=entry.options.get(
+            CONF_POSITION_TRACKING, DEFAULT_POSITION_TRACKING
+        ),
+        motion_recording=entry.options.get(
+            CONF_MOTION_RECORDING, DEFAULT_MOTION_RECORDING
+        ),
+    )
     coordinator.async_start()
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

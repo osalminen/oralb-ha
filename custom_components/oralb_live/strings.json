@@ -20,7 +20,15 @@
     "step": {
       "init": {
         "description": "Choose whether Home Assistant should cooperate with the charger/app or own the brush connection directly. A paired iO Sense is discovered and matched automatically.",
-        "data": { "connection_mode": "Connection mode" }
+        "data": {
+          "connection_mode": "Connection mode",
+          "position_tracking": "Position tracking (experimental)",
+          "motion_recording": "Record motion data (local files)"
+        },
+        "data_description": {
+          "position_tracking": "Live mode only. Subscribes to the brush's motion stream and logs its rate at debug level.",
+          "motion_recording": "Live mode only. Saves raw motion frames per brushing session to oralb_live_motion/ in your Home Assistant config folder. Old files are deleted automatically (max 50 files / 50 MB). Turns on position tracking."
+        }
       }
     }
   },

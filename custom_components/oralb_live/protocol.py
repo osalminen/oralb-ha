@@ -44,7 +44,8 @@ def parse_comino_sensor_snapshot(
 ) -> tuple[DashboardRecord, ...]:
     """Decode the two Comino IMU samples returned by a brush FF0D read.
 
-    FF0D stores the newest record first. Bytes 18-19 identify the payload as
+    The record order is unverified for notifications; records are returned in
+    wire order. Bytes 18-19 identify the payload as
     Comino motion data; the two records themselves use the same axis order and
     scale as the FF0E dashboard stream.
     """

@@ -49,6 +49,19 @@ CONNECTION_MODE_LIVE = "live"
 CONNECTION_MODE_CHARGER = "charger_priority"
 DEFAULT_CONNECTION_MODE = CONNECTION_MODE_CHARGER
 
+# Opt-in (live mode only): subscribe to the FF0D motion stream and log its
+# frame rate at debug level.
+CONF_POSITION_TRACKING = "position_tracking"
+DEFAULT_POSITION_TRACKING = False
+# Opt-in (live mode only): record raw FF0D frames per session to local files;
+# implies the subscription.
+CONF_MOTION_RECORDING = "motion_recording"
+DEFAULT_MOTION_RECORDING = False
+# Directory (under the HA config dir) for recorded motion files.
+MOTION_LOG_DIR = "oralb_live_motion"
+# Brushes known to have position detection (more may follow).
+POSITION_MODEL_IDS = frozenset({53})
+
 DATA_SOURCE_ADVERTISEMENT = "advertisement"
 DATA_SOURCE_CHARGER = "charger_bridge"
 DATA_SOURCE_DIRECT = "direct_brush"
