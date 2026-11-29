@@ -72,6 +72,7 @@ class PassiveSessionDurationTests(unittest.TestCase):
         c = coordinator.OralBLiveCoordinator(
             MagicMock(), "AA:BB:CC:DD:EE:FF", "test", mode
         )
+        c._store.async_load = AsyncMock(return_value=None)
         c._session_pause_grace_seconds = 0
         c._maybe_schedule_sync = lambda *args, **kwargs: None
         c._schedule_connect = lambda *args, **kwargs: None
@@ -600,6 +601,7 @@ class PauseResumeSessionTests(unittest.TestCase):
         c = coordinator.OralBLiveCoordinator(
             MagicMock(), "AA:BB:CC:DD:EE:FF", "test", mode
         )
+        c._store.async_load = AsyncMock(return_value=None)
         c._session_pause_grace_seconds = 20
         c._schedule_pending_session_finalize = lambda: False
         c._maybe_schedule_sync = lambda *args, **kwargs: None
@@ -997,6 +999,7 @@ class PauseResumeTimeoutTests(unittest.IsolatedAsyncioTestCase):
             "test",
             const.CONNECTION_MODE_CHARGER,
         )
+        c._store.async_load = AsyncMock(return_value=None)
         c._session_pause_grace_seconds = 20
         c._schedule_pending_session_finalize = lambda: False
         c._store.async_save = AsyncMock()

@@ -30,6 +30,7 @@ from homeassistant.components.bluetooth import (
 )
 from homeassistant.components.bluetooth.match import BluetoothCallbackMatcher
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_change
 from homeassistant.helpers.storage import Store
@@ -57,6 +58,7 @@ from .const import (
     CHAR_MODEL_ID,
     CHAR_PACER,
     CHAR_PRESSURE,
+    CHAR_REFILL_CONFIGURE,
     CHAR_REFILL_REMAINDER,
     CHAR_RING_COLOR,
     CHAR_RTC,
@@ -84,7 +86,11 @@ from .const import (
     PERIODIC_SYNC_INTERVAL_SECONDS,
     PRESSURE_STATES,
     RECONNECT_INTERVAL_SECONDS,
+    REFILL_MAX_DAYS,
+    REFILL_MIN_DAYS,
+    REFILL_RESET_STORE_KEY,
     REFILL_STATES,
+    REFILL_V007_PAYLOAD_LENGTH,
     RELEASE_GRACE_SECONDS,
     RELEASE_STATES,
     RUNNING_STATE,
@@ -116,6 +122,8 @@ from .const import (
     brush_firmware_version,
 )
 from .protocol import (
+    build_refill_configure,
+    build_refill_reset,
     advance_pacer_progress,
     advance_session_timer_evidence,
     decode_advertisement_pressure,
@@ -217,6 +225,11 @@ class OralBLiveCoordinator:
             "refill_days": None,
             "refill_brushing_time": None,
             "refill_brushing_time_hours": None,
+            "refill_reset_pending": False,
+            "refill_reset_pending_days": None,
+            "refill_reset_requested_at": None,
+            "refill_reset_last_result": None,
+            "refill_reset_last_at": None,
             "ring_color": None,
             "ring_color_fourth_byte": None,
             "model_id": None,
@@ -340,6 +353,15 @@ class OralBLiveCoordinator:
         self._session_record_keys: list[tuple[int, int, int]] = []
         self._latest_session_record_key: tuple[int, int, int] | None = None
         self._session_records_loaded = False
+        # Brush-head reminder reset: raw FF2D evidence and the queued request.
+        self._refill_raw: bytes | None = None
+        self._refill_absent = False  # last FF2D read had no reminder
+        self._refill_reset_loaded = False
+        self._store_read = False
+        self._store_snapshot: Any = None
+        self._refill_reset_busy = False
+        self._refill_reset_task: asyncio.Task | None = None
+        self._refill_reset_attempted: str | None = None  # requested_at
         self._session_record_lock = asyncio.Lock()
         self._session_generation = 0
         self._processed_session_generation = 0
@@ -436,9 +458,11 @@ class OralBLiveCoordinator:
             self._charger_tick_task,
             self._session_face_read_task,
             self._session_finalize_task,
+            self._refill_reset_task,
         ):
             if task:
                 task.cancel()
+        self._refill_reset_task = None
         self._reconnect_task = None
         self._sync_task = None
         self._charger_tick_task = None
@@ -920,6 +944,7 @@ class OralBLiveCoordinator:
         self._apply_pacer(await read(CHAR_PACER, "pacer"))
         self._apply_available_modes(await read(CHAR_AVAILABLE_MODES, "available modes"))
         self._apply_refill(await read(CHAR_REFILL_REMAINDER, "refill remainder"))
+        await self._async_safe_refill_reset(client)
         self._apply_ring_color(await read(CHAR_RING_COLOR, "SmartRing color"))
         self._apply_smiley(
             await read(CHAR_SMILEY, "smiley", session_value=True), source=DATA_SOURCE_DIRECT
@@ -1636,6 +1661,12 @@ class OralBLiveCoordinator:
                         refill = await self._async_quiet_read(
                             client, CHAR_REFILL_REMAINDER, "refill remainder"
                         )
+                        stage = "refill reminder reset"
+                        readback = await self._async_safe_refill_reset(
+                            client, brief=True
+                        )
+                        if readback is not None:
+                            refill = readback
                         if self.data["model_id"] is None:
                             model_info = await self._async_quiet_read(
                                 client, CHAR_MODEL_ID, "device info"
@@ -1740,6 +1771,278 @@ class OralBLiveCoordinator:
             ):
                 return any_value_read
         return any_value_read
+
+    # ------------------------------------------------------ refill reset
+    def _refill_reset_store_value(self) -> dict[str, Any] | None:
+        if not self.data["refill_reset_pending"]:
+            return None
+        return {
+            "days": self.data["refill_reset_pending_days"],
+            "requested_at": self.data["refill_reset_requested_at"],
+            "attempted": (
+                self._refill_reset_attempted == self.data["refill_reset_requested_at"]
+            ),
+        }
+
+    async def _async_read_store(self) -> Any:
+        """Read the per-brush store once; both loaders share the snapshot."""
+        if not self._store_read:
+            self._store_snapshot = await self._store.async_load()
+            self._store_read = True
+        return self._store_snapshot
+
+    async def async_load_refill_reset(self) -> None:
+        """Public setup hook: restore a queued reset so entities show it early.
+
+        A failing store must not fail setup. The state stays unloaded, so a
+        later save re-reads the store and fails instead of overwriting it.
+        """
+        try:
+            await self._async_load_refill_reset()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning(
+                "%s: could not restore a queued brush-head reset: %r", self.name, err
+            )
+
+    async def _async_load_refill_reset(self) -> None:
+        """Restore a queued reset from the per-brush store (once)."""
+        if self._refill_reset_loaded:
+            return
+        stored = await self._async_read_store()
+        self._refill_reset_loaded = True
+        pending = (
+            stored.get(REFILL_RESET_STORE_KEY) if isinstance(stored, dict) else None
+        )
+        if self.data["refill_reset_pending"] or not isinstance(pending, dict):
+            return
+        days = pending.get("days")
+        requested_at = pending.get("requested_at")
+        if (
+            type(days) is int
+            and REFILL_MIN_DAYS <= days <= REFILL_MAX_DAYS
+            and isinstance(requested_at, str)
+            and dt_util.parse_datetime(requested_at) is not None
+        ):
+            self.data["refill_reset_pending"] = True
+            self.data["refill_reset_pending_days"] = days
+            self.data["refill_reset_requested_at"] = requested_at
+            if pending.get("attempted") is True:
+                self._refill_reset_attempted = requested_at
+            self._push()
+
+    async def _async_persist_refill_reset(self) -> None:
+        """Save the queue state, keeping the other store keys intact."""
+        await self._async_load_session_records()
+        await self._async_save_session_records()
+
+    def _refill_reset_client(self) -> BleakClientWithServiceCache | None:
+        client = self._client
+        if client is not None and client.is_connected and self._owns_client(client):
+            return client
+        return None
+
+    async def async_request_refill_reset(self, days: int) -> None:
+        """Queue a brush-head reminder reset and apply it if connected now."""
+        if type(days) is not int or not REFILL_MIN_DAYS <= days <= REFILL_MAX_DAYS:
+            raise ValueError(
+                f"days must be between {REFILL_MIN_DAYS} and {REFILL_MAX_DAYS}"
+            )
+        if self._refill_absent:
+            raise HomeAssistantError(
+                "The brush reports no brush-head reminder, so it "
+                "does not support resetting it"
+            )
+        await self._async_load_refill_reset()
+        self.data["refill_reset_pending"] = True
+        self.data["refill_reset_pending_days"] = days
+        self.data["refill_reset_requested_at"] = dt_util.utcnow().isoformat()
+        await self._async_persist_refill_reset()
+        self._push()
+        if (client := self._refill_reset_client()) is not None:
+            await self._async_safe_refill_reset(client)
+
+    def _refill_reset_blocked(self) -> bool:
+        """True while the brush is brushing; a reset must not interrupt it."""
+        return (
+            self._session_active
+            or self.data.get("state_raw") == RUNNING_STATE
+            or self._pending_session is not None
+            or (
+                self._session_finalize_task is not None
+                and not self._session_finalize_task.done()
+                and self._session_finalize_task is not asyncio.current_task()
+            )
+        )
+
+    def _schedule_refill_reset_retry(self) -> None:
+        """Apply a queued reset once a session ends on a still-open connection."""
+        if (
+            self.data["refill_reset_pending"]
+            and not self._refill_reset_busy
+            and (self._refill_reset_task is None or self._refill_reset_task.done())
+            and (client := self._refill_reset_client()) is not None
+        ):
+            self._refill_reset_task = self.hass.async_create_task(
+                self._async_safe_refill_reset(client)
+            )
+
+    async def _async_finish_refill_reset(
+        self, result: str, requested_at: str | None = None
+    ) -> None:
+        # A newer request queued during the attempt stays pending.
+        if (
+            requested_at is None
+            or self.data["refill_reset_requested_at"] == requested_at
+        ):
+            self.data["refill_reset_pending"] = False
+            self.data["refill_reset_pending_days"] = None
+            self.data["refill_reset_requested_at"] = None
+        self.data["refill_reset_last_result"] = result
+        self.data["refill_reset_last_at"] = dt_util.utcnow().isoformat()
+        await self._async_persist_refill_reset()
+        self._push()
+
+    async def _async_safe_refill_reset(
+        self,
+        client: BleakClientWithServiceCache,
+        *,
+        brief: bool = False,
+    ) -> bytearray | None:
+        """Restore and apply a queued reset without ever breaking the caller.
+
+        A failing store must not abort a connection or sync; the reset simply
+        stays pending for the next connection.
+        """
+        try:
+            await self._async_load_refill_reset()
+            if not self.data["refill_reset_pending"]:
+                return None
+            return await self._async_apply_pending_refill_reset(client, brief=brief)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("%s: refill reset skipped: %r", self.name, err)
+            return None
+
+    async def _async_apply_pending_refill_reset(
+        self,
+        client: BleakClientWithServiceCache,
+        *,
+        brief: bool = False,
+    ) -> bytearray | None:
+        """Write a queued reset; return the read-back bytes when one was read.
+
+        Callers already own the connection (live client or the brief-sync
+        client), so nothing is connected here. The busy flag is set and
+        checked without an await in between, so attempts never overlap.
+        """
+        if self._refill_reset_busy or not self.data["refill_reset_pending"]:
+            return None
+        days = self.data["refill_reset_pending_days"]
+        requested_at = self.data["refill_reset_requested_at"]
+        if type(days) is not int or requested_at is None:
+            return None
+        if self._refill_reset_blocked():
+            _LOGGER.debug("%s: refill reset deferred: brushing", self.name)
+            return None
+        self._refill_reset_busy = True
+        try:
+            if brief:
+                blocker = self._sync_window_blocker()
+                if blocker is not None:
+                    _LOGGER.debug("%s: refill reset deferred: %s", self.name, blocker)
+                    return None
+            elif not self._owns_client(client):
+                return None
+            before = await self._async_sync_read(
+                client, CHAR_REFILL_REMAINDER, "refill remainder"
+            )
+            if before is None:
+                return None
+            _LOGGER.debug(
+                "%s: refill before reset: %s", self.name, bytes(before).hex(" ")
+            )
+            parsed_before = parse_refill_remainder(before)
+            self._apply_refill(before)
+            if "refill_days" not in parsed_before:
+                _LOGGER.warning(
+                    "%s: brush reports no brush-head reminder; reset not applied",
+                    self.name,
+                )
+                await self._async_finish_refill_reset("rejected", requested_at)
+                return None
+            if (
+                self._refill_reset_attempted == requested_at
+                and parsed_before.get("refill_state_raw") == 0
+                and parsed_before["refill_days"] in (days - 1, days)
+            ):
+                # An earlier write took effect but its read-back was lost.
+                await self._async_finish_refill_reset("ok", requested_at)
+                _LOGGER.info(
+                    "%s: brush-head reminder already at %d days", self.name, days
+                )
+                return before
+            v007 = len(before) >= REFILL_V007_PAYLOAD_LENGTH
+            try:
+                configure = build_refill_configure(v007)
+                payload = build_refill_reset(days, v007)
+                previous = self._refill_reset_attempted
+                self._refill_reset_attempted = requested_at
+                try:
+                    await self._async_persist_refill_reset()
+                except BaseException:
+                    self._refill_reset_attempted = previous
+                    raise
+                # State may have changed while the store write was awaited.
+                if (
+                    self._refill_reset_blocked()
+                    or (
+                        self._sync_window_blocker() is not None
+                        if brief
+                        else not self._owns_client(client)
+                    )
+                ):
+                    _LOGGER.debug("%s: refill reset deferred before write", self.name)
+                    return None
+                async with asyncio.timeout(SYNC_READ_TIMEOUT_SECONDS):
+                    await client.write_gatt_char(
+                        CHAR_REFILL_CONFIGURE, configure, response=False
+                    )
+                    await client.write_gatt_char(
+                        CHAR_REFILL_REMAINDER, payload, response=False
+                    )
+            except (BleakError, TimeoutError) as err:
+                _LOGGER.debug(
+                    "%s: refill reset write failed, will retry: %r", self.name, err
+                )
+                return None
+            after = await self._async_sync_read(
+                client, CHAR_REFILL_REMAINDER, "refill remainder"
+            )
+            if after is None:
+                _LOGGER.debug("%s: refill read-back failed, will retry", self.name)
+                return None
+            _LOGGER.debug(
+                "%s: refill after reset: %s", self.name, bytes(after).hex(" ")
+            )
+            parsed = parse_refill_remainder(after)
+            if parsed.get("refill_state_raw") == 0 and parsed.get("refill_days") == days:
+                self._apply_refill(after)
+                await self._async_finish_refill_reset("ok", requested_at)
+                _LOGGER.info(
+                    "%s: brush-head reminder reset to %d days", self.name, days
+                )
+            else:
+                _LOGGER.warning(
+                    "%s: brush rejected the brush-head reminder reset (read-back %s)",
+                    self.name,
+                    bytes(after).hex(" "),
+                )
+                self._apply_refill(after)
+                await self._async_finish_refill_reset("rejected", requested_at)
+            return after
+        finally:
+            self._refill_reset_busy = False
 
     async def _async_quiet_read(
         self,
@@ -1864,7 +2167,7 @@ class OralBLiveCoordinator:
         if self._session_records_loaded:
             return
         stored = (
-            await self._store.async_load()
+            await self._async_read_store()
             if self._last_synced_session_ts is None
             else {}
         )
@@ -1887,7 +2190,11 @@ class OralBLiveCoordinator:
 
     async def _async_save_session_records(self) -> None:
         """Persist record identities alongside the backwards-compatible marker."""
+        # Reuses the snapshot the session loader read, so no extra store read.
+        # Read the store (shared snapshot) so a persisted queue is never dropped.
+        await self._async_load_refill_reset()
         await self._store.async_save({
+            REFILL_RESET_STORE_KEY: self._refill_reset_store_value(),
             "last_session_ts": self._last_synced_session_ts,
             "last_session_key": (
                 list(self._latest_session_record_key)
@@ -2482,6 +2789,9 @@ class OralBLiveCoordinator:
         finally:
             if self._session_finalize_task is asyncio.current_task():
                 self._session_finalize_task = None
+            # The finalize itself may already have cleared the field.
+            if not self._stopping and self._session_finalize_task is None:
+                self._schedule_refill_reset_retry()
 
     def _finalize_pending_session(self, generation: int | None = None) -> bool:
         """Publish one pending logical session and increment its count once."""
@@ -2821,6 +3131,7 @@ class OralBLiveCoordinator:
         )
         self._accumulate_session_pressure_time(observed_stop)
         self._session_active = False
+        self._schedule_refill_reset_retry()
         self._last_passive_session_at = None
         self._passive_reset_baseline = None
         self._cancel_charger_ticker()
@@ -3239,6 +3550,11 @@ class OralBLiveCoordinator:
         if payload is None:
             return
         parsed = parse_refill_remainder(payload)
+        if "refill_days" in parsed:
+            self._refill_raw = bytes(payload)
+            self._refill_absent = False
+        elif parsed:
+            self._refill_absent = True
         if parsed:
             self.data.update(parsed)
             if "refill_brushing_time" in parsed:

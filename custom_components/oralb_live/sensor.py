@@ -38,6 +38,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util import dt as dt_util
 
+from ._head_common import brush_device_info
 from .availability import resolve_toothbrush_entity_availability
 from .const import (
     DOMAIN,
@@ -509,19 +510,7 @@ class OralBLiveSensor(SensorEntity, RestoreEntity):
 
     def _device_info(self, data: dict[str, Any]) -> DeviceInfo:
         """Build current toothbrush registry metadata."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, self.coordinator.address)},
-            connections={(CONNECTION_BLUETOOTH, self.coordinator.address)},
-            name=brush_device_name(self.coordinator.address, data.get("model_name")),
-            manufacturer="Oral-B",
-            model=data.get("model_name"),
-            sw_version=data.get("firmware_version"),
-            hw_version=(
-                f"BLE protocol {data['protocol_version']}"
-                if data.get("protocol_version") is not None
-                else None
-            ),
-        )
+        return brush_device_info(self.coordinator.address, data)
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()

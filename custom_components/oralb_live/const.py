@@ -72,6 +72,9 @@ CHAR_PACER = "a0f0ff26-5047-4d53-8208-4f72616c2d42"  # per-sector seconds
 CHAR_SESSION_DATA = "a0f0ff29-5047-4d53-8208-4f72616c2d42"  # last session
 CHAR_RING_COLOR = "a0f0ff2b-5047-4d53-8208-4f72616c2d42"  # RGB + extra byte
 CHAR_REFILL_REMAINDER = "a0f0ff2d-5047-4d53-8208-4f72616c2d42"
+# Configure characteristic: a selector written here picks what the next FF2D
+# write means.
+CHAR_REFILL_CONFIGURE = "a0f0ff21-5047-4d53-8208-4f72616c2d42"
 
 NOTIFY_CHARS = (
     CHAR_STATE,
@@ -238,6 +241,16 @@ SMILEYS: dict[int, str] = {
     10: "special_10",
     11: "special_11",
 }
+
+# Brush-head reminder reset (the brush's built-in refill countdown).
+REFILL_CONFIGURE_SELECTOR = 49
+REFILL_CONFIGURE_LEGACY_PREFIX = 55  # protocol below V007 prepends this
+REFILL_SECONDS_PER_DAY = 240
+REFILL_MIN_DAYS = 7
+REFILL_MAX_DAYS = 270  # 270 * 240 = 64800 still fits the u16 seconds field
+REFILL_DEFAULT_DAYS = 90
+REFILL_V007_PAYLOAD_LENGTH = 9
+REFILL_RESET_STORE_KEY = "refill_reset_pending"
 
 REFILL_STATES: dict[int, str] = {
     0: "on",

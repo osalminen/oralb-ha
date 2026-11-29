@@ -9,6 +9,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Literal
 
+# protocol.py must load without the package (see tests/test_protocol.py), so
+# these mirror the REFILL_* values in const.py; a test keeps them equal.
+_REFILL_SELECTOR = 49
+_REFILL_LEGACY_PREFIX = 55
+_REFILL_SECONDS_PER_DAY = 240
+_REFILL_MIN_DAYS = 7
+_REFILL_MAX_DAYS = 270
+_REFILL_V007_LENGTH = 9
+
 
 SessionRecord = dict[str, int | float]
 SessionRecordDecoder = Callable[[bytes | bytearray], SessionRecord]
@@ -243,6 +252,29 @@ def parse_refill_remainder(payload: bytes | bytearray) -> dict[str, int]:
     if brushing_seconds != 0xFFFF:
         result["refill_brushing_time"] = brushing_seconds
     return result
+
+
+def build_refill_configure(v007: bool) -> bytes:
+    """Payload for the configure characteristic before a refill reset."""
+    if v007:
+        return bytes([_REFILL_SELECTOR])
+    return bytes([_REFILL_LEGACY_PREFIX, _REFILL_SELECTOR])
+
+
+def build_refill_reset(days: int, v007: bool) -> bytes:
+    """FF2D payload that restarts the brush-head countdown at ``days``."""
+    if type(days) is not int or not _REFILL_MIN_DAYS <= days <= _REFILL_MAX_DAYS:
+        raise ValueError(
+            f"days must be between {_REFILL_MIN_DAYS} and {_REFILL_MAX_DAYS}"
+        )
+    payload = (
+        bytes([0x00])
+        + days.to_bytes(2, "little")
+        + (days * _REFILL_SECONDS_PER_DAY).to_bytes(2, "little")
+    )
+    if v007:
+        payload += bytes(_REFILL_V007_LENGTH - len(payload))
+    return payload
 
 
 def parse_ring_color(payload: bytes | bytearray) -> dict[str, int | str]:
