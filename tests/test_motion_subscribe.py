@@ -271,6 +271,46 @@ class MotionRecordingTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(task, return_exceptions=True)
             self.assertEqual(c._motion_rec_state, "idle")
 
+    async def test_subscribe_during_active_session_starts_recording(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            c = self._recording_coordinator(tmp)
+            c._session_active = True
+            client = _Client()
+            await _subscribe(c, client)
+            await self._settle(c)
+            self.assertEqual(c._motion_rec_state, "recording")
+            self.assertEqual(len(self._files(tmp)), 1)
+            c._schedule_motion_recording_stop()
+            await self._settle(c)
+
+    async def test_subscribe_without_session_does_not_record(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            c = self._recording_coordinator(tmp)
+            await _subscribe(c, _Client())
+            await self._settle(c)
+            self.assertEqual(c._motion_rec_state, "idle")
+            self.assertEqual(self._files(tmp), [])
+
+    async def test_reconnect_keeps_same_recording(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            c = self._recording_coordinator(tmp)
+            c._session_active = True
+            await _subscribe(c, _Client())
+            await self._settle(c)
+            c._detach_direct_client()
+            self.assertFalse(c._motion_subscribed)
+            client2 = _Client()
+            await _subscribe(c, client2)
+            await self._settle(c)
+            self.assertEqual(len(self._files(tmp)), 1)
+            frame = types.SimpleNamespace(uuid=const.CHAR_SENSOR_DATA)
+            client2.subscriptions[const.CHAR_SENSOR_DATA](frame, bytearray(VALID))
+            c._schedule_motion_recording_stop()
+            await self._settle(c)
+            kinds = self._kinds(self._files(tmp)[0])
+            self.assertEqual(kinds.count("frame"), 1)
+            self.assertEqual(kinds.count("end"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

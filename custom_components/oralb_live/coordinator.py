@@ -950,6 +950,13 @@ class OralBLiveCoordinator:
         self._motion_errors_logged = 0
         self._motion_last_summary = now
         self._motion_subscribed = True
+        if (
+            self._motion_recording
+            and self._session_active
+            and self._motion_rec_state == "idle"
+        ):
+            # The session began (from an advertisement) before this subscription.
+            self._schedule_motion_recording_start()
         _LOGGER.debug("%s: FF0D motion notifications subscribed", self.name)
 
     def _check_position_model(self) -> None:
