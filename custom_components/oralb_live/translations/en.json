@@ -80,6 +80,12 @@
           "upper_front_inner": "Upper front inner",
           "lower_front_outer": "Lower front outer",
           "lower_front_inner": "Lower front inner",
+          "right_outer_both": "Right outer, both jaws",
+          "left_outer_both": "Left outer, both jaws",
+          "front_outer_both": "Front outer, both jaws",
+          "right_both": "Right, both jaws",
+          "left_both": "Left, both jaws",
+          "front_both": "Front, both jaws",
           "out_of_mouth": "Out of mouth"
         }
       }

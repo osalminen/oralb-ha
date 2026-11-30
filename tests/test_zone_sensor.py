@@ -38,6 +38,7 @@ LAST_ZONES = {
     "zone_target_seconds": {"upper_right": 30},
     "zone_high_pressure_seconds": {"upper_right": 2},
     "coverage_pct": 55,
+    "zone_all_covered": True,
 }
 
 
@@ -45,8 +46,8 @@ def _coordinator(path: str = "model.npz", layout: str = "6", **data):
     c = MagicMock()
     c.address = "AA:BB:CC:DD:EE:FF"
     c.available = True
-    c._zone_model_path = path
-    c._zone_layout = layout
+    c.zone_enabled = bool(path)
+    c.zone_layout = layout
     c.data = dict(data)
     return c
 
@@ -90,17 +91,30 @@ class BrushingZoneSetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(zone), 1)
         self.assertEqual(
             zone[0].entity_description.options,
-            [*zone_model.ZONES_6, zone_model.OUT_OF_MOUTH],
+            [
+                *zone_model.ZONES_6,
+                "right_both",
+                "left_both",
+                "front_both",
+                zone_model.OUT_OF_MOUTH,
+            ],
         )
+        self.assertEqual(len(zone[0].entity_description.options), 10)
 
     async def test_entity_with_sixteen_zone_options(self) -> None:
         entities = await _setup(_coordinator(layout="16"))
         zone = next(e for e in entities if e.entity_description.key == "brushing_zone")
         self.assertEqual(
             zone.entity_description.options,
-            [*zone_model.ZONES_16, zone_model.OUT_OF_MOUTH],
+            [
+                *zone_model.ZONES_16,
+                "right_outer_both",
+                "left_outer_both",
+                "front_outer_both",
+                zone_model.OUT_OF_MOUTH,
+            ],
         )
-        self.assertEqual(len(zone.entity_description.options), 17)
+        self.assertEqual(len(zone.entity_description.options), 20)
 
 
 class BrushingZoneEntityTests(unittest.IsolatedAsyncioTestCase):

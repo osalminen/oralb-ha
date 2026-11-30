@@ -119,6 +119,10 @@ class LoadTests(_Base):
         self.assertEqual(model.zone_weights("16", 3), [])
         self.assertEqual(model.zone_weights("9", 0), [])
 
+    def test_oversized_weight_count_rejected(self) -> None:
+        meta = _meta(hidden=1024, layers=4, classes=64, models=8)
+        self.assertRejected(self.write(meta, arrays={}), "too large")
+
     def test_single_layout_and_float16(self) -> None:
         meta = _meta()
         del meta["zone_maps"]["16"]
@@ -316,6 +320,39 @@ def _ref_gru(xs, wi, wh, bi, bh, h0, reverse):
         h = new
         outs[t] = list(h)
     return [outs[t] for t in range(len(xs))], h
+
+
+class ResolvePathTests(_Base):
+    def test_valid_relative_and_absolute(self) -> None:
+        path = self.write()
+        expected = path.resolve()
+        self.assertEqual(zm.resolve_zone_model_path(self.dir, "model.npz"), expected)
+        self.assertEqual(zm.resolve_zone_model_path(self.dir, str(path)), expected)
+
+    def test_rejects_bad_input(self) -> None:
+        self.write()
+        (self.dir / "sub").mkdir()
+        (self.dir / "notes.txt").write_bytes(b"x")
+        with tempfile.TemporaryDirectory() as other:
+            outside = pathlib.Path(other) / "m.npz"
+            outside.write_bytes(b"x")
+            cases = [
+                str(outside),
+                "../" + outside.name,
+                "notes.txt",
+                "sub",
+                "missing.npz",
+                "",
+                "   ",
+            ]
+            for raw in cases:
+                with self.subTest(raw=raw):
+                    self.assertIsNone(zm.resolve_zone_model_path(self.dir, raw))
+
+    def test_missing_config_dir(self) -> None:
+        self.assertIsNone(
+            zm.resolve_zone_model_path(self.dir / "nope", "model.npz")
+        )
 
 
 class GruTests(_Base):

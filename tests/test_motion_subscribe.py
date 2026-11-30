@@ -73,7 +73,7 @@ class MotionSubscribeTests(unittest.IsolatedAsyncioTestCase):
             notify(types.SimpleNamespace(uuid=const.CHAR_SENSOR_DATA), bytearray(b"\x01"))
         mark.assert_not_called()
         self.assertEqual(c._last_activity, 123.0)
-        summary = c._motion_stats.summary(1e9)
+        summary = c._motion.stats.summary(1e9)
         self.assertEqual(summary["errors"], 1)
         self.assertGreaterEqual(summary["frames"], 1)
 
@@ -84,7 +84,7 @@ class MotionSubscribeTests(unittest.IsolatedAsyncioTestCase):
         notify = client.subscriptions[const.CHAR_SENSOR_DATA]
         c._client = None
         notify(types.SimpleNamespace(uuid=const.CHAR_SENSOR_DATA), bytearray(VALID))
-        self.assertEqual(c._motion_stats.summary(1e9)["frames"], 0)
+        self.assertEqual(c._motion.stats.summary(1e9)["frames"], 0)
 
     async def test_ff0d_failure_keeps_other_subscriptions(self) -> None:
         for err in (BleakError("no"), TimeoutError()):
@@ -114,10 +114,10 @@ class MotionRecordingTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_session_hooks_schedule_start_and_stop(self) -> None:
         c = _make(motion_recording=True)
-        with patch.object(c, "_schedule_motion_recording_start") as start:
+        with patch.object(c._motion, "schedule_recording_start") as start:
             c._begin_session()
             start.assert_not_called()  # no FF0D subscription yet
-            c._motion_subscribed = True
+            c._motion.subscribed = True
             c._begin_session()
         start.assert_called_once()
 
@@ -127,11 +127,11 @@ class MotionRecordingTests(unittest.IsolatedAsyncioTestCase):
             client = _Client()
             await _subscribe(c, client)
             notify = client.subscriptions[const.CHAR_SENSOR_DATA]
-            c._schedule_motion_recording_start()
+            c._motion.schedule_recording_start()
             await self._settle(c)
             for _ in range(3):
                 notify(types.SimpleNamespace(uuid=const.CHAR_SENSOR_DATA), bytearray(VALID))
-            c._schedule_motion_recording_stop()
+            c._motion.schedule_recording_stop()
             await self._settle(c)
             files = list((pathlib.Path(tmp) / const.MOTION_LOG_DIR).glob("*.jsonl"))
             self.assertEqual(len(files), 1)
@@ -144,8 +144,8 @@ class MotionRecordingTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("test", json.loads(text.splitlines()[0]).values())
 
     async def _settle(self, c) -> None:
-        while c._motion_tasks:
-            await asyncio.gather(*list(c._motion_tasks))
+        while c._motion.tasks:
+            await asyncio.gather(*list(c._motion.tasks))
             await asyncio.sleep(0)
 
     def _files(self, tmp: str):
@@ -158,26 +158,26 @@ class MotionRecordingTests(unittest.IsolatedAsyncioTestCase):
     async def test_stop_then_immediate_begin_creates_second_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             c = self._recording_coordinator(tmp)
-            c._schedule_motion_recording_start()
+            c._motion.schedule_recording_start()
             await self._settle(c)
-            c._schedule_motion_recording_stop()
-            c._schedule_motion_recording_start()  # while the close is pending
+            c._motion.schedule_recording_stop()
+            c._motion.schedule_recording_start()  # while the close is pending
             await self._settle(c)
-            self.assertEqual(c._motion_rec_state, "recording")
-            c._schedule_motion_recording_stop()
+            self.assertEqual(c._motion.rec_state, "recording")
+            c._motion.schedule_recording_stop()
             await self._settle(c)
             files = self._files(tmp)
             self.assertEqual(len(files), 2)
             for f in files:
                 self.assertEqual(self._kinds(f).count("end"), 1)
-            self.assertFalse(c._motion_recorder.active)
+            self.assertFalse(c._motion.recorder.active)
 
     async def test_async_stop_with_pending_stop_single_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             c = self._recording_coordinator(tmp)
-            c._schedule_motion_recording_start()
+            c._motion.schedule_recording_start()
             await self._settle(c)
-            c._schedule_motion_recording_stop()
+            c._motion.schedule_recording_stop()
             await c.async_stop()
             files = self._files(tmp)
             self.assertEqual(len(files), 1)
@@ -189,14 +189,14 @@ class MotionRecordingTests(unittest.IsolatedAsyncioTestCase):
             client = _Client()
             await _subscribe(c, client)
             notify = client.subscriptions[const.CHAR_SENSOR_DATA]
-            c._schedule_motion_recording_start()
+            c._motion.schedule_recording_start()
             await self._settle(c)
-            base = c._motion_recording_opened
+            base = c._motion.recording_opened
             frame = types.SimpleNamespace(uuid=const.CHAR_SENSOR_DATA)
             with patch.object(coordinator.time, "monotonic", return_value=base + 901.0):
                 notify(frame, bytearray(VALID))
                 notify(frame, bytearray(VALID))
-                self.assertEqual(c._motion_rec_state, "closing")
+                self.assertEqual(c._motion.rec_state, "closing")
                 await self._settle(c)
             files = self._files(tmp)
             self.assertEqual(len(files), 1)
@@ -210,15 +210,15 @@ class MotionRecordingTests(unittest.IsolatedAsyncioTestCase):
             client = _Client()
             await _subscribe(c, client)
             notify = client.subscriptions[const.CHAR_SENSOR_DATA]
-            c._schedule_motion_recording_start()
+            c._motion.schedule_recording_start()
             await self._settle(c)
             frame = types.SimpleNamespace(uuid=const.CHAR_SENSOR_DATA)
-            base = c._motion_recording_opened
+            base = c._motion.recording_opened
             notify(frame, bytearray(VALID))
             with patch.object(coordinator.time, "monotonic", return_value=base + 5.0):
                 notify(frame, bytearray(VALID))  # starts a flush
-            self.assertIsNotNone(c._motion_flush_task)
-            c._schedule_motion_recording_stop()
+            self.assertIsNotNone(c._motion.flush_task)
+            c._motion.schedule_recording_stop()
             notify(frame, bytearray(VALID))  # after stop: must not be recorded
             await self._settle(c)
             kinds = self._kinds(self._files(tmp)[0])
@@ -229,13 +229,13 @@ class MotionRecordingTests(unittest.IsolatedAsyncioTestCase):
     async def test_stop_during_start_leaves_no_open_handle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             c = self._recording_coordinator(tmp)
-            c._schedule_motion_recording_start()
+            c._motion.schedule_recording_start()
             await asyncio.sleep(0)  # open_session is now in flight
             await asyncio.sleep(0)
             c._stopping = True
             await c.async_stop()
-            self.assertFalse(c._motion_recorder.active)
-            self.assertEqual(c._motion_rec_state, "idle")
+            self.assertFalse(c._motion.recorder.active)
+            self.assertEqual(c._motion.rec_state, "idle")
 
     async def test_no_recording_without_ff0d_subscription(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -247,29 +247,29 @@ class MotionRecordingTests(unittest.IsolatedAsyncioTestCase):
     async def test_begin_stop_begin_queued_back_to_back(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             c = self._recording_coordinator(tmp)
-            c._schedule_motion_recording_start()
+            c._motion.schedule_recording_start()
             await asyncio.sleep(0)  # first open_session is in flight
             await asyncio.sleep(0)
-            c._schedule_motion_recording_stop()
-            c._schedule_motion_recording_start()
+            c._motion.schedule_recording_stop()
+            c._motion.schedule_recording_start()
             await self._settle(c)
-            self.assertEqual(c._motion_rec_state, "recording")
-            self.assertTrue(c._motion_recorder.active)
+            self.assertEqual(c._motion.rec_state, "recording")
+            self.assertTrue(c._motion.recorder.active)
             files = self._files(tmp)
             self.assertEqual(len(files), 2)
             self.assertEqual(self._kinds(files[0]).count("end"), 1)
             self.assertNotIn("end", self._kinds(files[1]))
-            c._schedule_motion_recording_stop()
+            c._motion.schedule_recording_stop()
             await self._settle(c)
 
     async def test_cancelled_start_returns_to_idle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             c = self._recording_coordinator(tmp)
-            c._schedule_motion_recording_start()
-            task = next(iter(c._motion_tasks))
+            c._motion.schedule_recording_start()
+            task = next(iter(c._motion.tasks))
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-            self.assertEqual(c._motion_rec_state, "idle")
+            self.assertEqual(c._motion.rec_state, "idle")
 
     async def test_subscribe_during_active_session_starts_recording(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -278,9 +278,9 @@ class MotionRecordingTests(unittest.IsolatedAsyncioTestCase):
             client = _Client()
             await _subscribe(c, client)
             await self._settle(c)
-            self.assertEqual(c._motion_rec_state, "recording")
+            self.assertEqual(c._motion.rec_state, "recording")
             self.assertEqual(len(self._files(tmp)), 1)
-            c._schedule_motion_recording_stop()
+            c._motion.schedule_recording_stop()
             await self._settle(c)
 
     async def test_subscribe_without_session_does_not_record(self) -> None:
@@ -288,7 +288,7 @@ class MotionRecordingTests(unittest.IsolatedAsyncioTestCase):
             c = self._recording_coordinator(tmp)
             await _subscribe(c, _Client())
             await self._settle(c)
-            self.assertEqual(c._motion_rec_state, "idle")
+            self.assertEqual(c._motion.rec_state, "idle")
             self.assertEqual(self._files(tmp), [])
 
     async def test_reconnect_keeps_same_recording(self) -> None:
@@ -298,14 +298,14 @@ class MotionRecordingTests(unittest.IsolatedAsyncioTestCase):
             await _subscribe(c, _Client())
             await self._settle(c)
             c._detach_direct_client()
-            self.assertFalse(c._motion_subscribed)
+            self.assertFalse(c._motion.subscribed)
             client2 = _Client()
             await _subscribe(c, client2)
             await self._settle(c)
             self.assertEqual(len(self._files(tmp)), 1)
             frame = types.SimpleNamespace(uuid=const.CHAR_SENSOR_DATA)
             client2.subscriptions[const.CHAR_SENSOR_DATA](frame, bytearray(VALID))
-            c._schedule_motion_recording_stop()
+            c._motion.schedule_recording_stop()
             await self._settle(c)
             kinds = self._kinds(self._files(tmp)[0])
             self.assertEqual(kinds.count("frame"), 1)

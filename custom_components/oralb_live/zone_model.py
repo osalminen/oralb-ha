@@ -39,6 +39,8 @@ ZONES_16: tuple[str, ...] = tuple(
 MAX_FILE_BYTES = 32 * 1024 * 1024
 MAX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
 MAX_MEMBERS = 256
+# Total weight count cap: the uncompressed size limit at 4 bytes per weight.
+MAX_WEIGHTS = MAX_UNCOMPRESSED_BYTES // 4
 
 FORMAT_NAME = "oralb_live.zone_model"
 FORMAT_VERSION = 1
@@ -172,6 +174,39 @@ def _parse_zone_maps(meta: dict, classes: int, oom: int) -> dict:
     return result
 
 
+def resolve_zone_model_path(config_dir: str | Path, raw: str) -> Path | None:
+    """Return the resolved path of an existing .npz file inside config_dir.
+
+    Relative paths are taken relative to config_dir. Returns None for anything
+    else (empty, missing, outside, not a file, wrong suffix); never raises.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        base = Path(config_dir).resolve(strict=True)
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = base / candidate
+        resolved = candidate.resolve(strict=True)
+        if (
+            resolved.is_relative_to(base)
+            and resolved.is_file()
+            and resolved.suffix.lower() == ".npz"
+        ):
+            return resolved
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def _weight_count(hidden: int, layers: int, classes: int, models: int) -> int:
+    per_model = classes * hidden + classes
+    for layer in range(layers):
+        size_in = INPUTS if layer == 0 else hidden
+        per_model += 2 * (3 * hidden * (size_in + hidden) + 6 * hidden + hidden)
+    return per_model * models
+
+
 def _expected_shapes(
     hidden: int, layers: int, classes: int, models: int
 ) -> dict[str, tuple[int, ...]]:
@@ -213,6 +248,8 @@ def load_zone_model(path: Path) -> ZoneModel:
             layers = _int_in(meta, "layers", 1, 4)
             classes = _int_in(meta, "classes", 2, 64)
             models = _int_in(meta, "models", 1, 8)
+            if _weight_count(hidden, layers, classes, models) > MAX_WEIGHTS:
+                raise ZoneModelError("model too large")
             oom = _int_in(meta, "out_of_mouth_class", 0, classes - 1)
             index = meta.get("input_index")
             if (

@@ -32,53 +32,66 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(z.ZONES_16[0], "upper_right_outer")
         self.assertEqual(z.ZONES_16[12], "upper_front_outer")
         self.assertAlmostEqual(sum(z.TARGETS_6.values()), 120.0)
-        self.assertAlmostEqual(sum(z.TARGETS_16.values()), 120.0)
+        self.assertAlmostEqual(sum(z.TARGETS_16.values()), 112.0)
+        self.assertEqual(z.CAP_16, 7.5)
+        self.assertEqual(z.TARGET_16, 7.0)
+        self.assertEqual(z.TARGETS_6["upper_right"], 22.5)
+        self.assertEqual(z.TARGETS_6["lower_front"], 15.0)
+        self.assertEqual(set(z.TARGETS_16.values()), {7.0})
 
     def test_zone_cap_and_round(self):
         self.assertEqual(z.zone_coverage_pct(30, 22.5), 100)
         self.assertEqual(z.zone_coverage_pct(11.25, 22.5), 50)
         self.assertEqual(z.zone_coverage_pct(-1, 22.5), 0)
+        self.assertEqual(z.zone_coverage_pct(6.99, 7.0), 99)
+        self.assertEqual(z.zone_coverage_pct(7.0, 7.0), 100)
 
     def test_total(self):
         secs = {"upper_right": 100.0, "upper_left": 11.25}
-        self.assertEqual(
+        # mean of per-zone percentages (100, 50, 0, 0, 0, 0), floored
+        self.assertEqual(z.total_coverage_pct(secs, z.TARGETS_6), 25)
+        # the weighted form would give 28
+        self.assertNotEqual(
             z.total_coverage_pct(secs, z.TARGETS_6), round(33.75 / 120 * 100)
         )
         full = {k: 99.0 for k in z.TARGETS_16}
         self.assertEqual(z.total_coverage_pct(full, z.TARGETS_16), 100)
 
 
-class SmootherTests(unittest.TestCase):
-    def test_first_label_immediate(self):
-        self.assertEqual(z.DisplaySmoother().push("a"), "a")
+class LabelTests(unittest.TestCase):
+    def test_raw_label_changes_at_once(self):
+        a = z.ZoneAccumulator("6")
+        self.assertEqual(a.apply_window([("upper_right", 1.0)], 1.0, False), "upper_right")
+        self.assertEqual(a.apply_window([("lower_left", 1.0)], 1.0, False), "lower_left")
+        self.assertEqual(a.apply_window([("upper_right", 1.0)], 1.0, False), "upper_right")
 
-    def test_single_blips_ignored(self):
-        s = z.DisplaySmoother()
-        s.push("a")
-        self.assertEqual(s.push("b"), "a")
-        self.assertEqual(s.push("a"), "a")
-        self.assertEqual(s.push("c"), "a")
+    def test_both_jaw_pairs(self):
+        for layout, pairs in (("16", z.BOTH_JAW_16), ("6", z.BOTH_JAW_6)):
+            self.assertEqual(len(pairs), 3)
+            for pair, state in pairs.items():
+                a = z.ZoneAccumulator(layout)
+                first, second = sorted(pair)
+                d = a.apply_window([(first, 0.5), (second, 0.5)], 2.0, False)
+                self.assertEqual(d, state)
+                self.assertAlmostEqual(a.zone_seconds[first], 1.0)
+                self.assertAlmostEqual(a.zone_seconds[second], 1.0)
 
-    def test_two_of_three_switches(self):
-        s = z.DisplaySmoother()
-        s.push("a")
-        s.push("b")
-        self.assertEqual(s.push("b"), "b")
+    def test_both_jaw_state_names(self):
+        self.assertEqual(
+            sorted(z.both_jaw_states("16")),
+            ["front_outer_both", "left_outer_both", "right_outer_both"],
+        )
+        self.assertEqual(
+            sorted(z.both_jaw_states("6")),
+            ["front_both", "left_both", "right_both"],
+        )
 
-    def test_out_of_mouth_is_a_label(self):
-        s = z.DisplaySmoother()
-        s.push("a")
-        s.push(z.OUT_OF_MOUTH)
-        self.assertEqual(s.push(z.OUT_OF_MOUTH), z.OUT_OF_MOUTH)
-        s.push("a")
-        self.assertEqual(s.push("a"), "a")
-
-    def test_reset(self):
-        s = z.DisplaySmoother()
-        s.push("a")
-        s.push("a")
-        s.reset()
-        self.assertEqual(s.push("b"), "b")
+    def test_non_pair_split_returns_first_zone(self):
+        a = z.ZoneAccumulator("16")
+        d = a.apply_window(
+            [("upper_right_inner", 0.5), ("upper_right_chewing", 0.5)], 1.0, False
+        )
+        self.assertEqual(d, "upper_right_inner")
 
 
 class AccumulatorTests(unittest.TestCase):
@@ -97,29 +110,10 @@ class AccumulatorTests(unittest.TestCase):
         self.assertEqual(a.apply_window([], 1.0, True), z.OUT_OF_MOUTH)
         self.assertEqual(sum(a.zone_seconds.values()), 0.0)
 
-    def test_display_lags_credit_is_raw(self):
-        for layout, first, other in (
-            ("16", "upper_right_outer", "upper_right_inner"),
-            ("6", "upper_right", "lower_left"),
-        ):
-            a = z.ZoneAccumulator(layout)
-            a.apply_window([(first, 1.0)], 1.0, False)
-            a.apply_window([(first, 1.0)], 1.0, False)
-            self.assertEqual(a.apply_window([(other, 1.0)], 1.0, False), first)
-            self.assertEqual(a.zone_seconds[first], 2.0)
-            self.assertEqual(a.zone_seconds[other], 1.0)
-            self.assertEqual(a.apply_window([(other, 1.0)], 1.0, False), other)
-
-    def test_accumulator_reset_clears_display_history(self):
-        a = z.ZoneAccumulator("6")
-        a.apply_window([("upper_right", 1.0)], 1.0, False)
-        a.reset()
-        self.assertEqual(a.apply_window([("lower_left", 1.0)], 1.0, False), "lower_left")
-
     def test_split_and_high_pressure(self):
         a = z.ZoneAccumulator("6")
         d = a.apply_window([("upper_left", 0.25), ("lower_left", 0.75)], 2.0, True)
-        self.assertEqual(d, "upper_left")
+        self.assertEqual(d, "left_both")
         self.assertAlmostEqual(a.zone_seconds["upper_left"], 0.5)
         self.assertAlmostEqual(a.zone_seconds["lower_left"], 1.5)
         attrs = a.attributes()
@@ -132,8 +126,94 @@ class AccumulatorTests(unittest.TestCase):
         d = a.apply_window(
             [("upper_right_inner", 0.5), ("upper_right_chewing", 0.5)], 1.0, False
         )
-        self.assertEqual(d, "upper_right_outer")  # display lags
+        self.assertEqual(d, "upper_right_inner")
         self.assertEqual(a.zone_seconds["upper_right_inner"], 0.5)
+
+    def _acc16(self, **secs):
+        a = z.ZoneAccumulator("16")
+        for zone, sec in secs.items():
+            a.apply_window([(zone, 1.0)], sec, False)
+        return a
+
+    def test_cap_16(self):
+        a = self._acc16(upper_front_outer=9.0)
+        self.assertEqual(a.zone_seconds["upper_front_outer"], 7.5)
+
+    def test_outer_surplus_into_chewing(self):
+        a = self._acc16(upper_right_outer=8.0)
+        self.assertEqual(a.zone_seconds["upper_right_outer"], 7.5)
+        self.assertAlmostEqual(a.zone_seconds["upper_right_chewing"], 0.5)
+        self.assertEqual(a.zone_seconds["upper_right_inner"], 0.0)
+
+    def test_inner_surplus_into_chewing(self):
+        a = self._acc16(lower_left_inner=8.0)
+        self.assertAlmostEqual(a.zone_seconds["lower_left_chewing"], 0.5)
+
+    def test_chewing_surplus_inner_then_outer(self):
+        a = self._acc16(upper_left_chewing=8.0)
+        self.assertAlmostEqual(a.zone_seconds["upper_left_inner"], 0.5)
+        self.assertEqual(a.zone_seconds["upper_left_outer"], 0.0)
+        a = self._acc16(upper_left_inner=7.0, upper_left_chewing=15.0)
+        self.assertEqual(a.zone_seconds["upper_left_chewing"], 7.5)
+        self.assertEqual(a.zone_seconds["upper_left_inner"], 7.5)
+        self.assertAlmostEqual(a.zone_seconds["upper_left_outer"], 7.0)
+
+    def test_front_surplus_dropped(self):
+        a = self._acc16(upper_front_inner=10.0)
+        self.assertEqual(sum(a.zone_seconds.values()), 7.5)
+
+    def test_both_jaw_halves_capped_separately(self):
+        a = z.ZoneAccumulator("16")
+        a.apply_window(
+            [("upper_right_outer", 0.5), ("lower_right_outer", 0.5)], 20.0, False
+        )
+        s = a.zone_seconds
+        self.assertEqual(s["upper_right_outer"], 7.5)
+        self.assertEqual(s["lower_right_outer"], 7.5)
+        self.assertEqual(s["upper_right_chewing"], 2.5)
+        self.assertEqual(s["lower_right_chewing"], 2.5)
+
+    def test_overflow_one_level_only(self):
+        a = self._acc16(upper_right_chewing=7.5, upper_right_outer=9.0)
+        s = a.zone_seconds
+        self.assertEqual(s["upper_right_outer"], 7.5)
+        self.assertEqual(s["upper_right_chewing"], 7.5)
+        self.assertEqual(s["upper_right_inner"], 0.0)
+
+    def test_high_pressure_uncapped(self):
+        a = z.ZoneAccumulator("16")
+        a.apply_window([("upper_front_outer", 1.0)], 10.0, True)
+        self.assertEqual(a.zone_seconds["upper_front_outer"], 7.5)
+        self.assertEqual(
+            a.attributes()["zone_high_pressure_seconds"]["upper_front_outer"], 10.0
+        )
+
+    def test_all_covered_16(self):
+        a = z.ZoneAccumulator("16")
+        for zone in z.ZONES_16:
+            a.apply_window([(zone, 1.0)], 7.0, False)
+        attrs = a.attributes()
+        self.assertIs(attrs["zone_all_covered"], False)
+        self.assertEqual(attrs["coverage_pct"], 100)
+        self.assertEqual(attrs["zone_target_seconds"]["upper_right_outer"], 7.0)
+        for zone in z.ZONES_16:
+            a.apply_window([(zone, 1.0)], 0.5, False)
+        self.assertIs(a.attributes()["zone_all_covered"], True)
+
+    def test_all_covered_6(self):
+        a = z.ZoneAccumulator("6")
+        self.assertIs(a.attributes()["zone_all_covered"], False)
+        for zone, t in z.TARGETS_6.items():
+            a.apply_window([(zone, 1.0)], t, False)
+        self.assertIs(a.attributes()["zone_all_covered"], True)
+
+    def test_merge_16_stays_capped_and_overflows(self):
+        a = self._acc16(upper_right_outer=6.0)
+        b = self._acc16(upper_right_outer=6.0)
+        a.merge(b.snapshot())
+        s = a.zone_seconds
+        self.assertEqual(s["upper_right_outer"], 7.5)
+        self.assertAlmostEqual(s["upper_right_chewing"], 4.5)
 
     def test_attributes(self):
         a = z.ZoneAccumulator("6")
@@ -170,6 +250,17 @@ class AccumulatorTests(unittest.TestCase):
         self.assertEqual(
             b.snapshot()["zone_high_pressure_seconds"]["upper_right"], 4.0
         )
+
+    def test_merge_skips_invalid_values(self):
+        for layout, zone in (("6", "upper_right"), ("16", "upper_right_outer")):
+            a = z.ZoneAccumulator(layout)
+            snap = a.snapshot()
+            for bad in (float("nan"), float("inf"), -3.0, True):
+                snap["zone_seconds"][zone] = bad
+                snap["zone_high_pressure_seconds"][zone] = bad
+                a.merge(snap)
+            self.assertEqual(sum(a.zone_seconds.values()), 0.0)
+            self.assertEqual(sum(a.snapshot()["zone_high_pressure_seconds"].values()), 0.0)
 
     def test_merge_other_layout_ignored(self):
         a = z.ZoneAccumulator("6")

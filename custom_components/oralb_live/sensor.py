@@ -49,6 +49,7 @@ from .const import (
 from .coordinator import OralBLiveCoordinator
 from .protocol import oscillation_angle_degrees
 from .zone_model import OUT_OF_MOUTH, ZONES_6, ZONES_16
+from .zones import both_jaw_states
 
 # Keys of the restorable per-session zone summary on the Last session sensor.
 LAST_SESSION_ZONE_KEYS = (
@@ -59,6 +60,7 @@ LAST_SESSION_ZONE_KEYS = (
     "zone_target_seconds",
     "zone_high_pressure_seconds",
     "coverage_pct",
+    "zone_all_covered",
 )
 
 
@@ -451,8 +453,8 @@ async def async_setup_entry(
     async_add_entities(
         OralBLiveSensor(coordinator, description) for description in SENSORS
     )
-    if coordinator._zone_model_path:
-        zones = ZONES_16 if coordinator._zone_layout == "16" else ZONES_6
+    if coordinator.zone_enabled:
+        zones = ZONES_16 if coordinator.zone_layout == "16" else ZONES_6
         async_add_entities(
             [
                 OralBZoneSensor(
@@ -462,7 +464,11 @@ async def async_setup_entry(
                         translation_key="brushing_zone",
                         data_key="brushing_zone",
                         device_class=SensorDeviceClass.ENUM,
-                        options=[*zones, OUT_OF_MOUTH],
+                        options=[
+                            *zones,
+                            *both_jaw_states(coordinator.zone_layout),
+                            OUT_OF_MOUTH,
+                        ],
                     ),
                 )
             ]

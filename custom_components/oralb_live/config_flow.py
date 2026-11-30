@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import voluptuous as vol
@@ -46,6 +45,7 @@ from .const import (
     ZONE_LAYOUT_16,
     brush_device_name,
 )
+from .zone_model import resolve_zone_model_path
 
 
 def _is_toothbrush(service_info: BluetoothServiceInfoBleak) -> bool:
@@ -154,19 +154,7 @@ class OralBLiveConfigFlow(ConfigFlow, domain=DOMAIN):
 
 def _zone_model_path_ok(config_dir: str, raw: str) -> bool:
     """Blocking check: raw is an existing .npz file inside config_dir."""
-    try:
-        base = Path(config_dir).resolve(strict=True)
-        candidate = Path(raw)
-        if not candidate.is_absolute():
-            candidate = base / candidate
-        resolved = candidate.resolve(strict=True)
-    except (OSError, RuntimeError, ValueError):
-        return False
-    return (
-        resolved.is_relative_to(base)
-        and resolved.is_file()
-        and resolved.suffix.lower() == ".npz"
-    )
+    return resolve_zone_model_path(config_dir, raw) is not None
 
 
 class OralBLiveOptionsFlow(OptionsFlow):

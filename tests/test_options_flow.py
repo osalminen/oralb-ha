@@ -151,20 +151,22 @@ class CoordinatorOptionTests(unittest.TestCase):
 
     def test_defaults_off(self) -> None:
         c = self._make()
-        self.assertEqual(c._zone_model_path, "")
-        self.assertEqual(c._zone_layout, "6")
+        self.assertEqual(c._zones.model_path, "")
+        self.assertEqual(c._zones.layout, "6")
+        self.assertFalse(c.zone_enabled)
+        self.assertEqual(c.zone_layout, "6")
         self.assertFalse(c._position_tracking)
-        self.assertFalse(c._motion_recording)
+        self.assertFalse(c._motion.enabled)
 
     def test_recording_implies_tracking(self) -> None:
         c = self._make(motion_recording=True)
         self.assertTrue(c._position_tracking)
-        self.assertTrue(c._motion_recording)
+        self.assertTrue(c._motion.enabled)
 
     def test_tracking_alone(self) -> None:
         c = self._make(position_tracking=True)
         self.assertTrue(c._position_tracking)
-        self.assertFalse(c._motion_recording)
+        self.assertFalse(c._motion.enabled)
 
 
 class UserStepTests(unittest.IsolatedAsyncioTestCase):

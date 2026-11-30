@@ -11,10 +11,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections import deque
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
-from pathlib import Path
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -81,7 +79,6 @@ from .const import (
     MIN_PASSIVE_SESSION_SECONDS,
     MODEL_NAMES,
     MODES,
-    MOTION_LOG_DIR,
     NOTIFY_CHARS,
     OPTIONAL_NOTIFY_CHARS,
     ORALB_MANUFACTURER_ID,
@@ -121,9 +118,9 @@ from .const import (
     SYNC_STATES,
     brush_firmware_version,
 )
-from .motion_log import MotionRecorder, MotionStats
-from .zone_model import ZoneModelError, load_zone_model
-from .zones import ZoneAccumulator, ZoneEstimator
+from .motion_runtime import MotionRuntime
+from .zone_runtime import ZoneRuntime
+from .zones import ZoneAccumulator
 from .protocol import (
     advance_pacer_progress,
     advance_session_timer_evidence,
@@ -135,7 +132,6 @@ from .protocol import (
     derive_pacer_progress,
     parse_available_modes,
     parse_battery_status,
-    parse_comino_sensor_snapshot,
     parse_device_info,
     parse_pacer,
     parse_pressure_sample,
@@ -204,25 +200,16 @@ class OralBLiveCoordinator:
         zone_layout: str = "6",
     ) -> None:
         self.hass = hass
-        self._zone_model_path = zone_model_path
-        self._zone_layout = zone_layout
+        self._zones = ZoneRuntime(self, zone_model_path, zone_layout)
         self._position_tracking = (
             position_tracking or motion_recording or bool(zone_model_path)
         )
-        self._zone_status = "loading" if zone_model_path else "off"
-        self._zone_model: Any = None
-        self._zone_acc: ZoneAccumulator | None = None
-        self._zone_estimator: ZoneEstimator | None = None
-        self._zone_state: Any = None
-        self._zone_queue: deque[list[tuple[int, ...]]] = deque(maxlen=4)
-        self._zone_reset_carry = False
-        self._zone_generation = 0
-        self._zone_worker: asyncio.Task | None = None
-        self._zone_tasks: set[asyncio.Task] = set()
-        self._motion_recording = motion_recording
+        self._motion = MotionRuntime(self, motion_recording)
         self.address = address
         self.name = name
         self.mode = mode
+        # Zone keys (brushing_zone, zone_live, zone_status) are added only when
+        # the zone feature is on, so they are deliberately not declared here.
         self.data: dict[str, Any] = {
             "state": None,
             "state_raw": None,
@@ -310,21 +297,6 @@ class OralBLiveCoordinator:
         self._unsub_midnight: callback | None = None
         self._stopping = False
         # --- FF0D motion stream (opt-in position tracking / recording) ---
-        self._motion_stats = MotionStats(time.monotonic())
-        self._motion_recorder: MotionRecorder | None = None
-        self._motion_frames_logged = 0
-        self._motion_errors_logged = 0
-        self._motion_last_summary = 0.0
-        self._motion_recording_t0 = 0.0
-        self._motion_recording_opened = 0.0
-        self._motion_rec_state = "idle"
-        self._motion_rec_gen = 0
-        self._motion_io_lock = asyncio.Lock()
-        self._motion_tasks: set[asyncio.Task] = set()
-        self._motion_subscribed = False
-        self._position_model_noted = False
-        self._motion_flush_task: asyncio.Task | None = None
-        self._motion_last_flush = 0.0
         # --- session tracking (live mode / passive adverts) ---
         self._session_active = False
         self._session_confirmed = False
@@ -473,12 +445,7 @@ class OralBLiveCoordinator:
             self._arm_sync_wakeup()
         if self.charger:
             self.charger.async_start()
-        if self._zone_model_path:
-            load_task = self.hass.async_create_background_task(
-                self._async_load_zone_model(), "oralb_live_zone_model_load"
-            )
-            self._zone_tasks.add(load_task)
-            load_task.add_done_callback(self._zone_tasks.discard)
+        self._zones.start()
         if self.mode == CONNECTION_MODE_LIVE:
             # The brush stops advertising while a client (for example an
             # iO Sense charger) holds its single slot, so advertisements
@@ -496,11 +463,8 @@ class OralBLiveCoordinator:
         # Do not lose an already stopped session merely because the integration
         # is being reloaded during its pause grace period.
         self._finalize_pending_session()
-        await self._async_motion_shutdown()
-        self._zone_queue.clear()
-        for task in (*self._zone_tasks, self._zone_worker):
-            if task:
-                task.cancel()
+        await self._motion.async_shutdown()
+        self._zones.stop()
         for task in (
             self._connect_task,
             self._disconnect_task,
@@ -979,7 +943,7 @@ class OralBLiveCoordinator:
 
         def receive_motion(_char: BleakGATTCharacteristic, payload: bytearray) -> None:
             if self._owns_client(client):
-                self._on_motion_notify(payload)
+                self._motion.on_notify(payload)
 
         try:
             async with asyncio.timeout(BLE_NOTIFY_TIMEOUT_SECONDS):
@@ -989,19 +953,7 @@ class OralBLiveCoordinator:
                 "%s: FF0D motion notifications unavailable: %s", self.name, err
             )
             return
-        now = time.monotonic()
-        self._motion_stats = MotionStats(now)
-        self._motion_frames_logged = 0
-        self._motion_errors_logged = 0
-        self._motion_last_summary = now
-        self._motion_subscribed = True
-        if (
-            self._motion_recording
-            and self._session_active
-            and self._motion_rec_state == "idle"
-        ):
-            # The session began (from an advertisement) before this subscription.
-            self._schedule_motion_recording_start()
+        self._motion.on_subscribed(time.monotonic())
         _LOGGER.debug("%s: FF0D motion notifications subscribed", self.name)
 
     def _check_position_model(self) -> None:
@@ -1019,325 +971,16 @@ class OralBLiveCoordinator:
                 model_id,
             )
 
-    def _on_motion_notify(self, payload: bytearray) -> None:
-        """Handle one FF0D frame. Cheap, and never raises."""
-        try:
-            now = time.monotonic()
-            raw = bytes(payload)
-            try:
-                records = parse_comino_sensor_snapshot(raw)
-            except ValueError:
-                records = None
-                self._motion_stats.add_error(now)
-                self._motion_errors_logged += 1
-                if self._motion_errors_logged <= 5 and _LOGGER.isEnabledFor(logging.DEBUG):
-                    _LOGGER.debug("%s: bad FF0D frame: %s", self.name, raw.hex())
-            else:
-                self._motion_stats.add(now, records)
-                self._zone_feed(records)
-                self._motion_frames_logged += 1
-                if self._motion_frames_logged <= 10 and _LOGGER.isEnabledFor(logging.DEBUG):
-                    _LOGGER.debug("%s: FF0D frame: %s", self.name, raw.hex())
-            recorder = self._motion_recorder
-            if recorder is not None and self._motion_rec_state == "recording":
-                recorder.add_frame(now - self._motion_recording_t0, raw, records)
-                self._maybe_flush_motion(now)
-            if now - self._motion_last_summary >= 10.0:
-                self._motion_last_summary = now
-                if _LOGGER.isEnabledFor(logging.DEBUG):
-                    _LOGGER.debug("FF0D motion: %s", self._motion_stats.summary(now))
-        except Exception:  # noqa: BLE001 - diagnostics must never break notifications
-            _LOGGER.debug("%s: FF0D frame handling failed", self.name, exc_info=True)
 
-    def _resolve_zone_model_path(self) -> Path:
-        config_dir = Path(self.hass.config.path("")).resolve(strict=True)
-        raw = Path(self._zone_model_path)
-        candidate = raw if raw.is_absolute() else Path(self.hass.config.path(str(raw)))
-        resolved = candidate.resolve(strict=True)
-        if not resolved.is_relative_to(config_dir):
-            raise ZoneModelError("model file is outside the configuration directory")
-        return resolved
+    @property
+    def zone_enabled(self) -> bool:
+        """True when a zone model path is configured."""
+        return self._zones.enabled
 
-    def _load_zone_model_blocking(self) -> Any:
-        model = load_zone_model(self._resolve_zone_model_path())
-        if self._zone_layout not in model.layouts:
-            raise ZoneModelError(
-                f"layout {self._zone_layout} is not in the model file"
-            )
-        return model
-
-    async def _async_load_zone_model(self) -> None:
-        self._zone_status = "loading"
-        try:
-            model = await self.hass.async_add_executor_job(
-                self._load_zone_model_blocking
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as err:  # noqa: BLE001 - never leave the status "loading"
-            _LOGGER.debug("%s: zone model load failed", self.name, exc_info=True)
-            self._zone_fail(str(err) or type(err).__name__)
-            self._push()
-            return
-        self._install_zone_model(model)
-        self._push()
-
-    def _install_zone_model(self, model: Any) -> None:
-        layout = self._zone_layout
-        self._zone_model = model
-        self._zone_acc = ZoneAccumulator(layout)
-        self._zone_estimator = ZoneEstimator(model.window, layout)
-        self._zone_state = model.new_state()
-        self._zone_queue.clear()
-        self._zone_reset_carry = False
-        self._zone_status = "ready"
-        self._zone_publish_live(None)
-
-    def _zone_fail(self, reason: str) -> None:
-        if self._zone_status != "error":
-            _LOGGER.warning("Zone model not loaded: %s", reason)
-        self._zone_status = "error"
-        self.data["zone_status"] = "error"
-        self._zone_queue.clear()
-
-    def _zone_publish_live(self, zone: str | None) -> bool:
-        """Store zone data; return True when brushing_zone or zone_live changed."""
-        attrs = self._zone_acc.attributes() if self._zone_acc else {}
-        live = {**attrs, "zone_schema": 1, "estimator": "model"}
-        changed = (
-            self.data.get("brushing_zone") != zone
-            or self.data.get("zone_live") != live
-        )
-        self.data["brushing_zone"] = zone
-        self.data["zone_live"] = live
-        self.data["zone_status"] = self._zone_status
-        return changed
-
-    def _zone_feed(self, records: Any) -> None:
-        if self._zone_status != "ready" or self._zone_estimator is None:
-            return
-        try:
-            window = self._zone_estimator.add_records(records)
-            if window is None:
-                return
-            if len(self._zone_queue) == self._zone_queue.maxlen:
-                self._zone_reset_carry = True
-                self._zone_generation += 1
-            self._zone_queue.append(window)
-            worker = self._zone_worker
-            if worker is None or worker.done():
-                self._zone_worker = self.hass.async_create_background_task(
-                    self._async_zone_worker(), "oralb_live_zone_worker"
-                )
-        except Exception:  # noqa: BLE001 - must never break notifications
-            _LOGGER.debug("%s: zone feed failed", self.name, exc_info=True)
-
-    async def _async_zone_worker(self) -> None:
-        model = self._zone_model
-        while self._zone_queue and self._zone_status == "ready" and not self._stopping:
-            window = self._zone_queue.popleft()
-            if self._zone_reset_carry:
-                self._zone_reset_carry = False
-                self._zone_state = model.new_state()
-            generation = self._zone_generation
-            try:
-                cls, state = await self.hass.async_add_executor_job(
-                    model.predict, window, self._zone_state
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as err:  # noqa: BLE001 - guard every predict failure
-                self._zone_fail(f"prediction failed: {err}")
-                self._push()
-                return
-            if self._zone_model is not model or self._zone_status != "ready":
-                return
-            if generation != self._zone_generation:
-                continue  # stale: the session was reset while predicting
-            self._zone_state = state
-            self._apply_zone_result(cls)
-
-    def _apply_zone_result(self, cls: int) -> None:
-        acc, estimator, model = self._zone_acc, self._zone_estimator, self._zone_model
-        if acc is None or estimator is None or model is None:
-            return
-        zone: str | None = None
-        if (
-            self._session_active
-            and self.data.get("state_raw") == RUNNING_STATE
-            and self.data.get("mode") != "tongue_clean"
-        ):
-            zone = acc.apply_window(
-                model.zone_weights(self._zone_layout, cls),
-                estimator.window_seconds,
-                self.data.get("pressure") == "high",
-            )
-        if self._zone_publish_live(zone):
-            self._push()
-
-    def _zone_take_snapshot(self) -> dict[str, Any] | None:
-        """Move the session's zone seconds into a pending-session snapshot."""
-        if self._zone_acc is None:
-            return None
-        snapshot = self._zone_acc.snapshot()
-        self._zone_generation += 1
-        self._zone_acc.reset()
-        self._zone_queue.clear()
-        if self._zone_estimator is not None:
-            self._zone_estimator.clear()
-        return snapshot
-
-    def _zone_reset_session(self) -> None:
-        if self._zone_acc is None:
-            return
-        self._zone_generation += 1
-        self._zone_acc.reset()
-        if self._zone_estimator is not None:
-            self._zone_estimator.clear()
-        if self._zone_model is not None:
-            self._zone_state = self._zone_model.new_state()
-        self._zone_queue.clear()
-        self._zone_reset_carry = False
-        self._zone_publish_live(None)
-
-    def _track_motion_task(self, coro: Any, name: str) -> asyncio.Task:
-        task = self.hass.async_create_background_task(coro, name)
-        self._motion_tasks.add(task)
-        task.add_done_callback(self._motion_tasks.discard)
-        return task
-
-    def _maybe_flush_motion(self, now: float) -> None:
-        if self._motion_rec_state != "recording":
-            return
-        recorder = self._motion_recorder
-        if recorder is None:
-            return
-        if now - self._motion_recording_opened > 900.0:
-            # Safety cap: a recording never stays open for more than 15 minutes.
-            self._schedule_motion_recording_stop()
-            return
-        task = self._motion_flush_task
-        if (
-            (task is not None and not task.done())
-            or now - self._motion_last_flush < 2.0
-            or recorder.pending_count() == 0
-        ):
-            return
-        self._motion_last_flush = now
-        self._motion_flush_task = self._track_motion_task(
-            self._async_motion_flush(recorder), "oralb_live_motion_flush"
-        )
-
-    async def _async_motion_flush(self, recorder: MotionRecorder) -> None:
-        async with self._motion_io_lock:
-            lines = recorder.take_pending()
-            if lines and recorder.active:
-                await self.hass.async_add_executor_job(recorder.write_lines, lines)
-
-    def _schedule_motion_recording_start(self) -> None:
-        if (
-            not self._motion_recording
-            or self._stopping
-            or self._motion_rec_state not in ("idle", "closing")
-        ):
-            return
-        self._motion_rec_state = "starting"
-        self._motion_rec_gen += 1
-        gen = self._motion_rec_gen
-        task = self._track_motion_task(
-            self._async_motion_recording_start(gen), "oralb_live_motion_start"
-        )
-        # A task cancelled before its first step never runs its own cleanup.
-        task.add_done_callback(lambda _t: self._motion_start_ended(gen))
-
-    def _motion_start_ended(self, gen: int) -> None:
-        if self._motion_rec_gen == gen and self._motion_rec_state == "starting":
-            self._motion_rec_state = "idle"
-
-    async def _async_motion_recording_start(self, gen: int) -> None:
-        # Waits for a pending close of the previous recording via the lock.
-        recording = False
-        try:
-            async with self._motion_io_lock:
-                if self._motion_rec_gen != gen or self._stopping:
-                    return
-                try:
-                    if self._motion_recorder is None:
-                        self._motion_recorder = MotionRecorder(
-                            Path(self.hass.config.path(MOTION_LOG_DIR))
-                        )
-                    recorder = self._motion_recorder
-                    metadata = {
-                        "model_id": self.data.get("model_id"),
-                        "protocol_version": self.data.get("protocol_version"),
-                        "firmware": self.data.get("firmware_version"),
-                        "mode": self.mode,
-                    }
-                    await self.hass.async_add_executor_job(
-                        recorder.open_session, dt_util.utcnow(), metadata
-                    )
-                except OSError as err:
-                    _LOGGER.warning("Motion recording could not start: %s", err)
-                    return
-                if self._motion_rec_gen != gen or self._stopping:
-                    # Superseded or shutting down while opening: close it again.
-                    await self.hass.async_add_executor_job(
-                        recorder.close_session, recorder.take_pending(), {}
-                    )
-                    return
-                now = time.monotonic()
-                self._motion_stats = MotionStats(now)
-                self._motion_recording_t0 = now
-                self._motion_recording_opened = now
-                self._motion_last_flush = now
-                self._motion_rec_state = "recording"
-                recording = True
-        finally:
-            if (
-                not recording
-                and self._motion_rec_gen == gen
-                and self._motion_rec_state == "starting"
-            ):
-                self._motion_rec_state = "idle"
-
-    def _schedule_motion_recording_stop(self) -> None:
-        if self._motion_rec_state not in ("starting", "recording"):
-            return
-        # Synchronous, so no frame, flush or cap check can schedule a second stop.
-        self._motion_rec_state = "closing"
-        self._motion_rec_gen += 1
-        self._track_motion_task(
-            self._async_motion_recording_stop(self._motion_rec_gen),
-            "oralb_live_motion_stop",
-        )
-
-    async def _async_motion_recording_stop(self, gen: int) -> None:
-        try:
-            async with self._motion_io_lock:
-                recorder = self._motion_recorder
-                if recorder is None or not recorder.active:
-                    return
-                summary = self._motion_stats.summary(time.monotonic())
-                _LOGGER.debug("%s: FF0D motion final: %s", self.name, summary)
-                await self.hass.async_add_executor_job(
-                    recorder.close_session, recorder.take_pending(), summary
-                )
-        finally:
-            if self._motion_rec_state == "closing" and self._motion_rec_gen == gen:
-                self._motion_rec_state = "idle"
-
-    async def _async_motion_shutdown(self) -> None:
-        self._schedule_motion_recording_stop()
-        tasks = set(self._motion_tasks)
-        if not tasks:
-            return
-        _done, pending = await asyncio.wait(tasks, timeout=10.0)
-        if pending:
-            _LOGGER.debug(
-                "%s: %d motion recording task(s) still pending at shutdown",
-                self.name,
-                len(pending),
-            )
+    @property
+    def zone_layout(self) -> str:
+        """Configured zone layout ("6" or "16")."""
+        return self._zones.layout
 
     async def _async_initial_reads(self, client: BleakClientWithServiceCache) -> None:
         async def read(
@@ -2959,7 +2602,7 @@ class OralBLiveCoordinator:
             return False
         self._cancel_session_finalize()
         self._pending_session = None
-        self._schedule_motion_recording_stop()
+        self._motion.schedule_recording_stop()
 
         was_counted = pending.counted
         self._count_session_for_today(
@@ -3033,21 +2676,22 @@ class OralBLiveCoordinator:
             self._pending_passive_sessions.append(pending.start)
             self._pending_passive_sessions = self._pending_passive_sessions[-10:]
 
-        if self._zone_acc is not None:
+        if self._zones.acc is not None:
             zones = (
                 ZoneAccumulator.from_snapshot(pending.zone_snapshot)
                 if pending.zone_snapshot
                 else None
             )
-            if zones is not None and any(
-                v > 0 for v in zones.zone_seconds.values()
-            ):
+            if zones is not None:
                 self.data["last_session_zones"] = {
                     **zones.attributes(),
                     "zone_source": "model",
                 }
             else:
                 self.data.pop("last_session_zones", None)
+        else:
+            # Zone feature off or model not usable: drop any restored value.
+            self.data.pop("last_session_zones", None)
 
         pending.counted = True
         self._recent_finalized_session = replace(
@@ -3116,9 +2760,9 @@ class OralBLiveCoordinator:
                 )
             )
         self._session_mode = self._session_mode or pending.mode
-        if self._zone_acc is not None and pending.zone_snapshot:
-            self._zone_acc.merge(pending.zone_snapshot)
-            self._zone_publish_live(self.data.get("brushing_zone"))
+        if self._zones.acc is not None and pending.zone_snapshot:
+            self._zones.acc.merge(pending.zone_snapshot)
+            self._zones.publish_live(self.data.get("brushing_zone"))
         self._session_confirmed = True
         self._session_generation_marked = True
         self._resume_timer_baseline = None
@@ -3148,9 +2792,8 @@ class OralBLiveCoordinator:
             self._invalidate_session_display_face_capture(advance_generation=True)
         self._session_active = True
         if not resuming_pending:
-            self._zone_reset_session()
-        if self._motion_recording and self._motion_subscribed:
-            self._schedule_motion_recording_start()
+            self._zones.reset_session()
+        self._motion.on_session_start()
         self._session_confirmed = confirmed
         self._last_passive_session_at = None
         self._passive_reset_baseline = None
@@ -3268,10 +2911,10 @@ class OralBLiveCoordinator:
                 else max(recent.pressure_force_max, self._session_pressure_force_max)
             )
         self._session_mode = self._session_mode or recent.mode
-        if self._zone_acc is not None and recent.zone_snapshot:
-            self._zone_acc.merge(recent.zone_snapshot)
+        if self._zones.acc is not None and recent.zone_snapshot:
+            self._zones.acc.merge(recent.zone_snapshot)
             recent.zone_snapshot = None  # never merge the same seconds twice
-            self._zone_publish_live(self.data.get("brushing_zone"))
+            self._zones.publish_live(self.data.get("brushing_zone"))
         self._session_confirmed = True
         self._session_generation_marked = True
         self._session_already_counted = True
@@ -3383,7 +3026,7 @@ class OralBLiveCoordinator:
             display_face_source=self._session_base_display_face_source,
             logical_generation=self._session_generation,
             counted=self._session_already_counted,
-            zone_snapshot=self._zone_take_snapshot(),
+            zone_snapshot=self._zones.take_snapshot(),
         )
         if last_passive_sample is None:
             self._open_session_display_face_capture()
@@ -3921,12 +3564,12 @@ class OralBLiveCoordinator:
 
     def _detach_direct_client(self) -> None:
         client, self._client = self._client, None
-        self._motion_subscribed = False
+        self._motion.subscribed = False
         if self._position_tracking and client is not None:
             _LOGGER.debug(
                 "%s: FF0D motion at disconnect: %s",
                 self.name,
-                self._motion_stats.summary(time.monotonic()),
+                self._motion.stats.summary(time.monotonic()),
             )
         self._cancel_session_display_face_read()
         self._cancel_direct_task("_disconnect_task")

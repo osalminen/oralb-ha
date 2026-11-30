@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import deque
+import math
 from typing import Any
 
 from .zone_model import OUT_OF_MOUTH, ZONES_6, ZONES_16
@@ -12,10 +12,35 @@ TARGETS_6: dict[str, float] = {
     "upper_front": 15.0,
     "lower_front": 15.0,
 }
-TARGETS_16: dict[str, float] = {z: 7.5 for z in ZONES_16}
+CAP_16 = 7.5
+TARGET_16 = 7.0
+TARGETS_16: dict[str, float] = {z: TARGET_16 for z in ZONES_16}
+ALL_COVERED_EPSILON = 1e-6
+
+_QUADRANTS = ("upper_right", "upper_left", "lower_right", "lower_left")
+NEIGHBOURS_16: dict[str, tuple[str, ...]] = {z: () for z in ZONES_16}
+for _q in _QUADRANTS:
+    NEIGHBOURS_16[f"{_q}_outer"] = (f"{_q}_chewing",)
+    NEIGHBOURS_16[f"{_q}_inner"] = (f"{_q}_chewing",)
+    NEIGHBOURS_16[f"{_q}_chewing"] = (f"{_q}_inner", f"{_q}_outer")
 
 WINDOW_HZ = 25.0
-SMOOTHER_HISTORY = 3
+
+# Both-jaw display states: the two zones of a window that covers both jaws.
+BOTH_JAW_16: dict[frozenset[str], str] = {
+    frozenset((f"upper_{side}_outer", f"lower_{side}_outer")): f"{side}_outer_both"
+    for side in ("right", "left", "front")
+}
+BOTH_JAW_6: dict[frozenset[str], str] = {
+    frozenset((f"upper_{side}", f"lower_{side}")): f"{side}_both"
+    for side in ("right", "left", "front")
+}
+
+
+def both_jaw_states(layout: str) -> list[str]:
+    """Both-jaw display states of a layout."""
+    pairs = BOTH_JAW_16 if layout == "16" else BOTH_JAW_6
+    return list(pairs.values())
 
 
 def _layout_info(layout: str) -> tuple[tuple[str, ...], dict[str, float]]:
@@ -27,10 +52,10 @@ def _layout_info(layout: str) -> tuple[tuple[str, ...], dict[str, float]]:
 
 
 def zone_coverage_pct(seconds: float, target: float) -> int:
-    """Coverage of one zone, 0-100, capped at the target."""
+    """Coverage of one zone, 0-100, floored and capped at the target."""
     if target <= 0:
         return 0
-    return round(min(max(seconds, 0.0), target) / target * 100)
+    return math.floor(min(max(seconds, 0.0), target) / target * 100 + 1e-9)
 
 
 def zones_coverage_pct(
@@ -45,42 +70,11 @@ def zones_coverage_pct(
 def total_coverage_pct(
     zone_seconds: dict[str, float], targets: dict[str, float]
 ) -> int:
-    total = sum(targets.values())
-    if total <= 0:
+    """Mean of the per-zone percentages, floored."""
+    if not targets:
         return 0
-    got = sum(
-        min(max(zone_seconds.get(z, 0.0), 0.0), t) for z, t in targets.items()
-    )
-    return round(got / total * 100)
-
-
-class DisplaySmoother:
-    """Display-only "2 of 3" smoothing of the shown zone (never used for credit)."""
-
-    def __init__(self) -> None:
-        self._history: deque[str] = deque(maxlen=SMOOTHER_HISTORY)
-        self._shown: str | None = None
-
-    def reset(self) -> None:
-        self._history.clear()
-        self._shown = None
-
-    def push(self, label: str) -> str:
-        self._history.append(label)
-        if self._shown is None:
-            self._shown = label
-            return label
-        counts: dict[str, int] = {}
-        last_index: dict[str, int] = {}
-        for i, entry in enumerate(self._history):
-            if entry == self._shown:
-                continue
-            counts[entry] = counts.get(entry, 0) + 1
-            last_index[entry] = i
-        candidates = [e for e, n in counts.items() if n >= 2]
-        if candidates:
-            self._shown = max(candidates, key=lambda e: (counts[e], last_index[e]))
-        return self._shown
+    pcts = zones_coverage_pct(zone_seconds, targets)
+    return int(sum(pcts.values()) // len(pcts))
 
 
 class ZoneAccumulator:
@@ -89,7 +83,6 @@ class ZoneAccumulator:
     def __init__(self, layout: str) -> None:
         self._zones, self._targets = _layout_info(layout)
         self.layout = layout
-        self._smoother = DisplaySmoother()
         self._seconds: dict[str, float] = dict.fromkeys(self._zones, 0.0)
         self._high: dict[str, float] = dict.fromkeys(self._zones, 0.0)
 
@@ -100,14 +93,43 @@ class ZoneAccumulator:
     def reset(self) -> None:
         self._seconds = dict.fromkeys(self._zones, 0.0)
         self._high = dict.fromkeys(self._zones, 0.0)
-        self._smoother.reset()
+
+    def _credit_time(self, zone: str, seconds: float) -> None:
+        """Credit seconds to a zone; layout 16 caps it and overflows one level."""
+        if zone not in self._seconds or seconds <= 0:
+            return
+        if self.layout != "16":
+            self._seconds[zone] += seconds
+            return
+        credit = min(max(0.0, CAP_16 - self._seconds[zone]), seconds)
+        self._seconds[zone] += credit
+        surplus = seconds - credit
+        for neighbour in NEIGHBOURS_16.get(zone, ()):
+            if surplus <= 0:
+                break
+            take = min(max(0.0, CAP_16 - self._seconds[neighbour]), surplus)
+            self._seconds[neighbour] += take
+            surplus -= take
 
     def _credit(self, zone: str, seconds: float, high_pressure: bool) -> None:
         if zone not in self._seconds or seconds <= 0:
             return
-        self._seconds[zone] += seconds
+        self._credit_time(zone, seconds)
         if high_pressure:
             self._high[zone] += seconds
+
+    def _all_covered(self) -> bool:
+        s = self._seconds
+        eps = ALL_COVERED_EPSILON
+        if self.layout == "6":
+            return all(s[z] >= t - eps for z, t in self._targets.items())
+        for q in _QUADRANTS:
+            if s[f"{q}_outer"] + s[f"{q}_chewing"] + s[f"{q}_inner"] < 22.5 - eps:
+                return False
+        for jaw in ("upper", "lower"):
+            if s[f"{jaw}_front_outer"] + s[f"{jaw}_front_inner"] < 15.0 - eps:
+                return False
+        return True
 
     def apply_window(
         self,
@@ -115,11 +137,18 @@ class ZoneAccumulator:
         seconds: float,
         high_pressure: bool,
     ) -> str:
-        """Credit one window and return the display zone."""
+        """Credit one window and return its raw display label."""
         valid = [(z, w) for z, w in weights if z in self._seconds]
         for zone, weight in valid:
             self._credit(zone, seconds * weight, high_pressure)
-        return self._smoother.push(valid[0][0] if valid else OUT_OF_MOUTH)
+        if not valid:
+            return OUT_OF_MOUTH
+        if len(valid) == 2:
+            both = BOTH_JAW_16 if self.layout == "16" else BOTH_JAW_6
+            state = both.get(frozenset((valid[0][0], valid[1][0])))
+            if state:
+                return state
+        return valid[0][0]
 
     def attributes(self) -> dict[str, Any]:
         return {
@@ -131,6 +160,7 @@ class ZoneAccumulator:
                 z: round(s, 1) for z, s in self._high.items()
             },
             "coverage_pct": total_coverage_pct(self._seconds, self._targets),
+            "zone_all_covered": self._all_covered(),
         }
 
     def snapshot(self) -> dict[str, Any]:
@@ -141,6 +171,11 @@ class ZoneAccumulator:
         }
 
     def merge(self, snapshot: dict[str, Any]) -> None:
+        """Add a snapshot of the same layout (a different layout is ignored).
+
+        Layout 16 replays each incoming zone through the capped credit, in
+        zone order; layout 6 and the high-pressure seconds are added as is.
+        """
         if not isinstance(snapshot, dict) or snapshot.get("layout") != self.layout:
             return
         for key, target in (
@@ -150,8 +185,19 @@ class ZoneAccumulator:
             data = snapshot.get(key)
             if not isinstance(data, dict):
                 continue
-            for zone, value in data.items():
-                if zone in target and isinstance(value, (int, float)):
+            capped = key == "zone_seconds" and self.layout == "16"
+            for zone in self._zones:
+                value = data.get(zone)
+                if (
+                    not isinstance(value, (int, float))
+                    or isinstance(value, bool)
+                    or not math.isfinite(value)
+                    or value < 0
+                ):
+                    continue
+                if capped:
+                    self._credit_time(zone, float(value))
+                else:
                     target[zone] += float(value)
 
     @classmethod
