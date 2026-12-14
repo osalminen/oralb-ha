@@ -9,6 +9,7 @@ Assistant imports, and numpy is only imported when a model is loaded.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import zipfile
@@ -35,6 +36,13 @@ ZONES_16: tuple[str, ...] = tuple(
     for jaw in ("upper", "lower")
     for surface in ("outer", "inner")
 )
+
+FRONT_ZONES_6: frozenset[str] = frozenset({"upper_front", "lower_front"})
+FRONT_ZONES_16: frozenset[str] = frozenset(z for z in ZONES_16 if "_front_" in z)
+# Factor applied to front classes when front down-weighting is enabled.
+FRONT_CLASS_WEIGHT = 0.5
+
+_LOGGER = logging.getLogger(__name__)
 
 MAX_FILE_BYTES = 32 * 1024 * 1024
 MAX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
@@ -351,6 +359,44 @@ class ZoneModel:
         self._scale = np.array(input_scale, dtype=np.float32)
         self._mean = np.array(input_mean, dtype=np.float32)
         self._std = np.array(input_std, dtype=np.float32)
+        self._class_weights = None
+        self._front_classes_cache: frozenset[int] | None = None
+
+    @property
+    def front_classes(self) -> frozenset[int]:
+        """Classes that map only to front zones (cached).
+
+        Taken from the 16-zone map, or the 6-zone map when there is none.
+        """
+        if self._front_classes_cache is None:
+            found: frozenset[int] = frozenset()
+            for layout, front in (("16", FRONT_ZONES_16), ("6", FRONT_ZONES_6)):
+                table = self._zone_maps.get(layout)
+                if table is None:
+                    continue
+                found = frozenset(
+                    class_id
+                    for class_id, entries in table.items()
+                    if entries and all(zone in front for zone, _ in entries)
+                )
+                break
+            self._front_classes_cache = found
+        return self._front_classes_cache
+
+    def set_front_weight(self, enabled: bool) -> None:
+        """Down-weight front classes in predict, or restore the default."""
+        if not enabled:
+            self._class_weights = None
+            return
+        front = self.front_classes
+        if not front:
+            _LOGGER.debug("Front weighting has no effect: model has no front classes")
+            self._class_weights = None
+            return
+        weights = self._np.ones(self.classes, dtype=self._np.float32)
+        for class_id in front:
+            weights[class_id] = FRONT_CLASS_WEIGHT
+        self._class_weights = weights
 
     @property
     def layouts(self) -> set[str]:
@@ -433,6 +479,8 @@ class ZoneModel:
             total += probs
             finals.append(final)
 
+        if self._class_weights is not None:
+            total = total * self._class_weights
         steps = np.argmax(total, axis=1)  # lowest index wins ties
         counts = np.bincount(steps, minlength=self.classes)
         class_id = int(np.argmax(counts))  # lowest id wins ties

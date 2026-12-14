@@ -29,6 +29,7 @@ from .const import (
     CONF_CONNECTION_MODE,
     CONF_MOTION_RECORDING,
     CONF_POSITION_TRACKING,
+    CONF_ZONE_FRONT_WEIGHT,
     CONF_ZONE_LAYOUT,
     CONF_ZONE_MODEL_PATH,
     CONNECTION_MODE_CHARGER,
@@ -36,6 +37,7 @@ from .const import (
     DEFAULT_CONNECTION_MODE,
     DEFAULT_MOTION_RECORDING,
     DEFAULT_POSITION_TRACKING,
+    DEFAULT_ZONE_FRONT_WEIGHT,
     DEFAULT_ZONE_LAYOUT,
     DEFAULT_ZONE_MODEL_PATH,
     DOMAIN,
@@ -219,6 +221,12 @@ class OralBLiveOptionsFlow(OptionsFlow):
                             mode=SelectSelectorMode.LIST,
                         )
                     ),
+                    vol.Required(
+                        CONF_ZONE_FRONT_WEIGHT,
+                        default=options.get(
+                            CONF_ZONE_FRONT_WEIGHT, DEFAULT_ZONE_FRONT_WEIGHT
+                        ),
+                    ): bool,
                 }
             ),
             errors=errors,

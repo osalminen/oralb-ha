@@ -198,9 +198,12 @@ class OralBLiveCoordinator:
         motion_recording: bool = False,
         zone_model_path: str = "",
         zone_layout: str = "6",
+        zone_front_weight: bool = False,
     ) -> None:
         self.hass = hass
-        self._zones = ZoneRuntime(self, zone_model_path, zone_layout)
+        self._zones = ZoneRuntime(
+            self, zone_model_path, zone_layout, front_weight=zone_front_weight
+        )
         self._position_tracking = (
             position_tracking or motion_recording or bool(zone_model_path)
         )

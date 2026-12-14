@@ -70,6 +70,9 @@ CONF_ZONE_LAYOUT = "zone_layout"
 ZONE_LAYOUT_6 = "6"
 ZONE_LAYOUT_16 = "16"
 DEFAULT_ZONE_LAYOUT = ZONE_LAYOUT_6
+# Optional: count front zone classes at half weight (off = like the app).
+CONF_ZONE_FRONT_WEIGHT = "zone_front_weight"
+DEFAULT_ZONE_FRONT_WEIGHT = False
 
 DATA_SOURCE_ADVERTISEMENT = "advertisement"
 DATA_SOURCE_CHARGER = "charger_bridge"

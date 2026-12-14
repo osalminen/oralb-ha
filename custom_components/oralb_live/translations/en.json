@@ -25,13 +25,15 @@
           "position_tracking": "Position tracking (experimental)",
           "motion_recording": "Record motion data (local files)",
           "zone_model_path": "Zone model file",
-          "zone_layout": "Zone layout"
+          "zone_layout": "Zone layout",
+          "zone_front_weight": "Reduce front zone bias"
         },
         "data_description": {
           "position_tracking": "Live mode only. Subscribes to the brush's motion stream and logs its rate at debug level.",
           "motion_recording": "Live mode only. Saves raw motion frames per brushing session to oralb_live_motion/ in your Home Assistant config folder. Old files are deleted automatically (max 50 files / 50 MB). Turns on position tracking.",
           "zone_model_path": "Optional. Path to a zone model file (.npz) inside the Home Assistant config folder. Leave empty to turn zone estimation off.",
-          "zone_layout": "Number of mouth zones the model reports: 6 or 16."
+          "zone_layout": "Number of mouth zones the model reports: 6 or 16.",
+          "zone_front_weight": "Counts the front zones at half weight, so side and chewing surfaces are less often read as front. Off keeps the model's own result."
         }
       }
     },

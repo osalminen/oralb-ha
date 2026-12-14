@@ -37,6 +37,9 @@ class FakeModel:
         self.calls = []
         self.new_states = 0
 
+    def set_front_weight(self, enabled):
+        self.front_weight = enabled
+
     def new_state(self):
         self.new_states += 1
         return ("state", self.new_states)
@@ -108,6 +111,36 @@ class ZoneOffTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_path_enables_subscription(self) -> None:
         self.assertTrue(_make(zone_model_path="m.npz")._position_tracking)
+
+
+class ZoneFrontWeightTests(unittest.IsolatedAsyncioTestCase):
+    async def test_default_off_does_not_touch_model(self) -> None:
+        c = _make(zone_model_path="m.npz")
+        self.assertFalse(c._zones.front_weight)
+        model = FakeModel()
+        model.set_front_weight = MagicMock()
+        c._zones.install_model(model)
+        model.set_front_weight.assert_not_called()
+
+    async def test_enabled_reaches_installed_model(self) -> None:
+        c = _make(zone_model_path="m.npz", zone_front_weight=True)
+        self.assertTrue(c._zones.front_weight)
+        model = FakeModel()
+        model.set_front_weight = MagicMock()
+        c._zones.install_model(model)
+        model.set_front_weight.assert_called_once_with(True)
+
+    async def test_enabled_on_loaded_model(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            (pathlib.Path(d) / "m.npz").write_bytes(b"x")
+            c = _make(zone_model_path="m.npz", zone_front_weight=True)
+            c.hass.config.path = lambda name: str(pathlib.Path(d) / name)
+            model = FakeModel()
+            model.set_front_weight = MagicMock()
+            with patch.object(zone_runtime, "load_zone_model", return_value=model):
+                await c._zones.async_load_model()
+        model.set_front_weight.assert_called_once_with(True)
+        self.assertEqual(c._zones.status, "ready")
 
 
 class ZoneLoadTests(unittest.IsolatedAsyncioTestCase):

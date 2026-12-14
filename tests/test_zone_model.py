@@ -561,6 +561,100 @@ class GruTests(_Base):
             cls, _ = model.predict(window, st)
         self.assertEqual(cls, expected)
 
+    # Front down-weighting. Fixture classes: 0 right side, 1 left side,
+    # 2 front, 3 out of mouth.
+    def _weighted(self, probs, enabled=True, **over):
+        model = self._model(models=1, **over)
+        model.set_front_weight(enabled)
+        return self._patched_predict(model, [[probs] * WINDOW])
+
+    def test_front_weight_off_is_unchanged(self) -> None:
+        model = self._model(models=1)
+        self.assertIsNone(model._class_weights)
+        self.assertEqual(self._patched_predict(model, [[[0.1, 0.1, 0.6, 0.2]] * WINDOW]), 2)
+        model.set_front_weight(False)
+        self.assertIsNone(model._class_weights)
+        self.assertEqual(self._patched_predict(model, [[[0.1, 0.1, 0.6, 0.2]] * WINDOW]), 2)
+
+    def test_front_weight_on_flips_close_front_win(self) -> None:
+        probs = [0.1, 0.4, 0.45, 0.05]
+        self.assertEqual(self._weighted(probs, enabled=False), 2)
+        self.assertEqual(self._weighted(probs, enabled=True), 1)
+
+    def test_front_weight_on_keeps_clear_front_win(self) -> None:
+        self.assertEqual(self._weighted([0.1, 0.25, 0.6, 0.05]), 2)
+
+    def test_front_weight_applies_to_ensemble_sum(self) -> None:
+        model = self._model(models=2)
+        model.set_front_weight(True)
+        m0 = [[0.0, 0.4, 0.5, 0.1]] * WINDOW
+        m1 = [[0.0, 0.4, 0.5, 0.1]] * WINDOW
+        self.assertEqual(self._patched_predict(model, [m0, m1]), 1)
+
+    def test_front_weight_tie_still_lowest_index(self) -> None:
+        # Front class 2 scaled to 0.4 ties side class 0 at 0.4; lowest wins.
+        self.assertEqual(self._weighted([0.4, 0.0, 0.8, 0.0]), 0)
+
+    def test_front_weight_out_of_mouth_unaffected(self) -> None:
+        self.assertEqual(self._weighted([0.0, 0.0, 0.1, 0.9]), 3)
+        model = self._model(models=1)
+        model.set_front_weight(True)
+        self.assertEqual(float(model._class_weights[3]), 1.0)
+
+    def test_front_classes_derived_from_zone_maps(self) -> None:
+        self.assertEqual(self._model().front_classes, frozenset({2}))
+        maps = {
+            "6": {
+                "0": [["upper_front", 1.0]],
+                "1": [["upper_front", 0.5], ["upper_left", 0.5]],
+                "2": [["lower_right", 1.0]],
+            },
+            "16": {
+                "0": [["upper_right_outer", 1.0]],
+                "1": [["upper_front_inner", 0.5], ["lower_front_inner", 0.5]],
+                "2": [["lower_front_outer", 0.5], ["upper_left_inner", 0.5]],
+            },
+        }
+        model = self._model(zone_maps=maps)
+        self.assertEqual(model.front_classes, frozenset({1}))
+
+    def test_front_weight_both_jaw_front_class_counts(self) -> None:
+        maps = {
+            "16": {
+                "0": [["upper_right_outer", 1.0]],
+                "1": [["upper_front_outer", 0.5], ["lower_front_outer", 0.5]],
+                "2": [["lower_left_inner", 1.0]],
+            },
+        }
+        self.assertEqual(self._weighted([0.1, 0.5, 0.4, 0.0], zone_maps=maps), 2)
+
+    def test_front_weight_six_zone_fallback(self) -> None:
+        maps = {
+            "6": {
+                "0": [["upper_right", 1.0]],
+                "1": [["lower_front", 1.0]],
+                "2": [["lower_left", 1.0]],
+            },
+        }
+        model = self._model(zone_maps=maps)
+        self.assertEqual(model.front_classes, frozenset({1}))
+        self.assertEqual(self._weighted([0.1, 0.5, 0.4, 0.0], zone_maps=maps), 2)
+
+    def test_front_weight_no_front_classes_no_effect(self) -> None:
+        maps = {
+            "6": {
+                "0": [["upper_right", 1.0]],
+                "1": [["lower_left", 1.0]],
+                "2": [["lower_right", 1.0]],
+            },
+        }
+        model = self._model(models=1, zone_maps=maps)
+        self.assertEqual(model.front_classes, frozenset())
+        model.set_front_weight(True)
+        self.assertIsNone(model._class_weights)
+        probs = [0.1, 0.2, 0.6, 0.1]
+        self.assertEqual(self._patched_predict(model, [[probs] * WINDOW]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

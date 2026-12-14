@@ -29,7 +29,7 @@ def _flow(
 
 
 class OptionsFlowTests(unittest.IsolatedAsyncioTestCase):
-    async def test_form_has_five_fields_with_false_defaults(self) -> None:
+    async def test_form_has_six_fields_with_false_defaults(self) -> None:
         result = await _flow().async_step_init(None)
         self.assertEqual(result["type"], "form")
         self.assertEqual(result["step_id"], "init")
@@ -42,8 +42,10 @@ class OptionsFlowTests(unittest.IsolatedAsyncioTestCase):
                 const.CONF_MOTION_RECORDING,
                 const.CONF_ZONE_MODEL_PATH,
                 const.CONF_ZONE_LAYOUT,
+                const.CONF_ZONE_FRONT_WEIGHT,
             },
         )
+        self.assertIs(schema[const.CONF_ZONE_FRONT_WEIGHT].default(), False)
         self.assertIs(schema[const.CONF_POSITION_TRACKING].default(), False)
         self.assertIs(schema[const.CONF_MOTION_RECORDING].default(), False)
         self.assertEqual(schema[const.CONF_ZONE_MODEL_PATH].default(), "")
@@ -51,10 +53,11 @@ class OptionsFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_form_uses_current_options(self) -> None:
         result = await _flow(
-            {const.CONF_POSITION_TRACKING: True}
+            {const.CONF_POSITION_TRACKING: True, const.CONF_ZONE_FRONT_WEIGHT: True}
         ).async_step_init(None)
         schema = {str(k): k for k in result["data_schema"].schema}
         self.assertIs(schema[const.CONF_POSITION_TRACKING].default(), True)
+        self.assertIs(schema[const.CONF_ZONE_FRONT_WEIGHT].default(), True)
         self.assertIs(schema[const.CONF_MOTION_RECORDING].default(), False)
 
     async def test_submit_creates_entry_with_data(self) -> None:
@@ -62,6 +65,7 @@ class OptionsFlowTests(unittest.IsolatedAsyncioTestCase):
             const.CONF_CONNECTION_MODE: const.CONNECTION_MODE_LIVE,
             const.CONF_POSITION_TRACKING: True,
             const.CONF_MOTION_RECORDING: False,
+            const.CONF_ZONE_FRONT_WEIGHT: True,
         }
         result = await _flow().async_step_init(data)
         self.assertEqual(result["type"], "create_entry")

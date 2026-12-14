@@ -36,8 +36,10 @@ class ZoneRuntime:
         coordinator: OralBLiveCoordinator,
         model_path: str = "",
         layout: str = "6",
+        front_weight: bool = False,
     ) -> None:
         self._coordinator = coordinator
+        self.front_weight = front_weight
         self.model_path = model_path
         self.layout = layout
         self.status = "loading" if model_path else "off"
@@ -114,6 +116,8 @@ class ZoneRuntime:
 
     def install_model(self, model: Any) -> None:
         layout = self.layout
+        if self.front_weight:
+            model.set_front_weight(True)
         self.model = model
         self.acc = ZoneAccumulator(layout)
         self.estimator = ZoneEstimator(model.window, layout)
