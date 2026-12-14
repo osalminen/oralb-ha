@@ -204,6 +204,7 @@ class OralBLiveCoordinator:
         self._position_tracking = (
             position_tracking or motion_recording or bool(zone_model_path)
         )
+        self._position_model_noted = False
         self._motion = MotionRuntime(self, motion_recording)
         self.address = address
         self.name = name

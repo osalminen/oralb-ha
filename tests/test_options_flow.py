@@ -168,6 +168,15 @@ class CoordinatorOptionTests(unittest.TestCase):
         self.assertTrue(c._position_tracking)
         self.assertFalse(c._motion.enabled)
 
+    def test_check_position_model_first_call_then_noop(self) -> None:
+        c = self._make(position_tracking=True)
+        c.data = {"model_id": 53}
+        self.assertFalse(c._position_model_noted)
+        c._check_position_model()
+        self.assertTrue(c._position_model_noted)
+        c._check_position_model()
+        self.assertTrue(c._position_model_noted)
+
 
 class UserStepTests(unittest.IsolatedAsyncioTestCase):
     async def test_user_form_renders_without_option_fields(self) -> None:
